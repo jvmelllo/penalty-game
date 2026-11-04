@@ -1,17 +1,7 @@
 using UnityEngine;
 
+// Script de teste antigo, não faz mais nada (evita enviar "TesteJV" ao ranking a cada Play).
+// Pode ser removido do objeto Leaderboard e apagado do projeto.
 public class TesteLeaderboard : MonoBehaviour
 {
-    void Start()
-    {
-        DreamloLeaderboard.Instance.SubmitScore("TesteJV", 7, ok =>
-        {
-            Debug.Log("Enviou? " + ok);
-            DreamloLeaderboard.Instance.GetTop(10, lista =>
-            {
-                foreach (var e in lista)
-                    Debug.Log(e.rank + " " + e.name + " " + e.score);
-            });
-        });
-    }
 }
