@@ -1,5 +1,7 @@
 # Penalty Shootout
 
+[Apresentação em PDF](Penalty_Shootout_Apresentacao.pdf) · [Jogar no itch.io](https://jvamm.itch.io/penalty-shootout)
+
 Jogo casual 2D de pênaltis feito em Unity, com placar online global (leaderboard). Projeto em grupo do Centro Universitário IBMR, disciplina **Usabilidade, desenvolvimento web, mobile e jogos**.
 
 **Jogue aqui:** https://jvamm.itch.io/penalty-shootout (roda direto no navegador, no computador ou no celular)
