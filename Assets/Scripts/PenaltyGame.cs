@@ -3,8 +3,13 @@ using UnityEngine;
 using UnityEngine.InputSystem;
 
 // Jogo de pênaltis 2D. Coloque este script em um GameObject vazio chamado "Game".
-// O campo, o gol, o goleiro e a bola são criados por código (nenhuma arte é necessária).
+// Tudo é criado por código: o cenário (estádio, torcida, gramado, gol), o goleiro, a bola,
+// os efeitos e os sons (veja ProceduralArt.cs e SoundSynth.cs). Nenhum arquivo de arte ou áudio é necessário.
 // A interface usa OnGUI para ser simples; depois dá para trocar por Canvas/UI.
+//
+// v3 fase 1: chute na grama quica e entra no gol; "NA TRAVE!" só quando o toque cai em cima da trave/travessão;
+// goleiro fica na linha do gol e defende com a mão (bola alta/média) ou com o pé (bola baixa); no celular,
+// arrasta para mirar e solta para chutar. A chance de defender continua a mesma de antes.
 public class PenaltyGame : MonoBehaviour
 {
     enum State { Menu, Aiming, Shooting, Result, GameOver, Ranking }
@@ -23,20 +28,48 @@ public class PenaltyGame : MonoBehaviour
     static readonly Vector2 GoalCenter = new Vector2(0f, 2.6f);
     const float GoalW = 8f;
     const float GoalH = 3f;
+    const float GoalLineY = 1.1f;                    // GoalCenter.y - GoalH / 2
     static readonly Vector2 BallStart = new Vector2(0f, -3.4f);
     static readonly Vector2 KeeperStart = new Vector2(0f, 1.95f);
     const float BallSize = 0.7f;
+    const float CamY = 1.4f;                         // a câmera olha um pouco para cima, para mostrar a torcida
+    const float BoardBase = 4.28f;                   // base das placas de publicidade (logo acima do travessão)
+    const float BoardH = 0.7f;
+
+    // ---------- Traves, quique e goleiro (v3 fase 1) ----------
+    const float PostW = 0.18f;                       // espessura das traves (igual ao desenho do gol)
+    const float PostHitMargin = 0.12f;               // folga em volta da trave: o toque precisa cair em cima dela (+ esta folga) para ser "na trave"
+    const float BounceEntryHeight = 0.4f;            // altura (acima da linha do gol) em que a bola quicada entra no gol
+    const float LowPoseMaxY = 1.8f;                  // bola abaixo disso: o goleiro defende com o pé; acima, com a mão
+    const float KeeperMaxX = 3.4f;                   // o goleiro nunca passa daqui (o gol vai até 4)
+    const float KeeperMaxY = 2.9f;                   // salto máximo: a cabeça fica sempre abaixo do travessão
+    const float ArmLenMax = 1.30f;                   // ombro até a ponta da luva, com o braço esticado (parado dá 0.78)
+    const float LegLenMax = 0.95f;                   // quadril até a ponta da chuteira, com a perna esticada (parada dá 0.38)
 
     State state = State.Menu;
     State rankingReturn = State.Menu;
 
     Camera cam;
-    SpriteRenderer ball, keeper;
-    Sprite squareSprite, circleSprite;
+    float shake;
 
-    int score;
+    // sprites gerados por código
+    Sprite squareSprite, circleSprite, ringSprite, roundSprite, vignetteSprite;
+
+    // objetos da cena
+    SpriteRenderer ball, ballShadow, keeperShadow, reticle, reticleDot;
+    Transform keeperRoot, armL, armR, netT, crowdRoot, vignetteT, fxRoot;
+    Transform legL, legR, armSpL, armSpR, gloveL, gloveR, sockL, sockR, bootL, bootR;   // membros do goleiro
+    Vector3 armSpBase, sockBase;
+    Texture2D ballTex;
+    Vector3 netBaseScale;
+    float netPulse, crowdPulse, goalFlash, flashTimer, trailTimer;
+
+    // pontuação e textos
+    int score, best;
+    bool isRecord;
     string playerName = "";
     string resultText = "";
+    int resultKind;                                  // 0 gol, 1 defesa, 2 pra fora, 3 na trave
     string submitStatus = "";
     List<DreamloLeaderboard.Entry> ranking = new List<DreamloLeaderboard.Entry>();
     bool rankingLoading;
@@ -44,40 +77,104 @@ public class PenaltyGame : MonoBehaviour
     // estado do chute em andamento
     float stateStart;
     float shotT;
-    Vector2 shotTarget, keeperTarget;
+    Vector2 shotTarget, keeperTarget, keeperFrom, ballVel;
     bool shotOnTarget, shotSaved;
+    enum ShotKind { Goal, Bounce, Post, Out }        // gol direto, quique na grama, trave/travessão, fora
+    ShotKind shotKind;
+    Vector2 bounceSpot, ballGround;                  // onde a bola toca a grama / ponto do gramado sob a bola (sombra)
+    bool bounceDone;
+    float ballGravity;                               // movimento da bola depois do chute (defesa, trave, fora)
+    bool ballShrink;
 
-    // estilos de interface
-    GUIStyle title, big, hud, small, field, button, rowStyle;
+    // pose final do goleiro neste chute (calculada em PlanKeeper)
+    Vector2 poseRoot;
+    float poseLean, poseArmL = -55f, poseArmR = 55f, poseLegL, poseLegR;
+    float poseArmLExt = 1f, poseArmRExt = 1f, poseLegLExt = 1f, poseLegRExt = 1f;
 
-    // ---------------------------------------------------------
+    // mira por arrastar (celular): o dedo fica embaixo e a mira aparece acima dele
+    bool aimTouching, touchAimValid;
+    Vector2 touchAimWorld;
+
+    // ---------- efeitos (confete, poeira, anéis) ----------
+    class Fx
+    {
+        public Transform t;
+        public SpriteRenderer sr;
+        public Vector2 vel;
+        public float rotVel, age, life, gravity, drag, sx, sy, growth;
+        public Color color;
+        public bool active;
+    }
+
+    class RingFx
+    {
+        public Transform t;
+        public SpriteRenderer sr;
+        public float age, life, maxSize;
+        public Color color;
+        public bool active;
+    }
+
+    readonly List<Fx> fxPool = new List<Fx>();
+    readonly List<RingFx> ringPool = new List<RingFx>();
+
+    static readonly Color[] ConfettiColors =
+    {
+        new Color(1f, 0.85f, 0.15f), new Color(0.2f, 0.85f, 0.35f), new Color(0.25f, 0.55f, 1f),
+        new Color(1f, 1f, 1f), new Color(1f, 0.30f, 0.30f), new Color(1f, 0.60f, 0.15f)
+    };
+
+    // ---------- áudio ----------
+    AudioSource sfx, ambience;
+    AudioClip clipKick, clipGoal, clipSave, clipMiss, clipWhistle, clipClick, clipCrowd;
+    bool muted;
+
+    // ---------- interface ----------
+    bool stylesReady;
+    float guiScale = 1f;
+    Rect soundRect;
+    GUIStyle textStyle, cardStyle, pillStyle, rowStyle, rowMeStyle, fieldStyle;
+    float textMaxW;                               // largura máxima do texto na tela atual (0 = usa a do retângulo)
+    readonly GUIContent fitContent = new GUIContent();
+    GUIStyle btnGreen, btnBlue, btnGray, btnSound;
+
+    // =========================================================
     void Start()
     {
         cam = Camera.main;
         if (cam != null)
         {
             cam.orthographic = true;
-            cam.transform.position = new Vector3(0f, 0f, -10f);
-            cam.backgroundColor = new Color(0.1f, 0.35f, 0.15f);
+            cam.transform.position = new Vector3(0f, CamY, -10f);
+            cam.transform.rotation = Quaternion.identity;
+            cam.backgroundColor = new Color(0.03f, 0.04f, 0.09f);
             cam.clearFlags = CameraClearFlags.SolidColor;
         }
 
         squareSprite = MakeSquareSprite();
-        circleSprite = MakeCircleSprite();
+        circleSprite = ProceduralArt.ToSprite(ProceduralArt.Circle(128));
+        ringSprite = ProceduralArt.ToSprite(ProceduralArt.Ring(128, 9f));
+        roundSprite = ProceduralArt.ToSprite(ProceduralArt.RoundedRect(64, 64, 24f,
+                          new Color(1f, 1f, 1f, 1f), new Color(0.72f, 0.75f, 0.82f, 1f)));
+
         BuildScene();
+        SetupAudio();
 
         playerName = PlayerPrefs.GetString("playerName", "");
+        best = PlayerPrefs.GetInt("bestScore", 0);
         ResetRound();
         SetState(State.Menu);
     }
 
     // ---------- Construção visual ----------
+    // size = tamanho em unidades do mundo; pos = posição local (no mundo, se não houver pai)
     SpriteRenderer MakeSprite(string n, Sprite s, Color c, Vector2 pos, Vector2 size, int order, Transform parent = null)
     {
         var go = new GameObject(n);
         if (parent != null) go.transform.SetParent(parent, false);
-        go.transform.position = new Vector3(pos.x, pos.y, 0f);
-        go.transform.localScale = new Vector3(size.x, size.y, 1f);
+        go.transform.localPosition = new Vector3(pos.x, pos.y, 0f);
+        Vector3 b = s.bounds.size;
+        go.transform.localScale = new Vector3(size.x / b.x, size.y / b.y, 1f);
         var sr = go.AddComponent<SpriteRenderer>();
         sr.sprite = s;
         sr.color = c;
@@ -85,48 +182,223 @@ public class PenaltyGame : MonoBehaviour
         return sr;
     }
 
+    void Line(Transform parent, Vector2 a, Vector2 b, float width, Color c, int order)
+    {
+        Vector2 d = b - a;
+        var sr = MakeSprite("Linha", squareSprite, c, (a + b) * 0.5f, new Vector2(d.magnitude, width), order, parent);
+        sr.transform.rotation = Quaternion.Euler(0f, 0f, Mathf.Atan2(d.y, d.x) * Mathf.Rad2Deg);
+    }
+
     void BuildScene()
     {
         var root = new GameObject("Cenario").transform;
+        fxRoot = new GameObject("Efeitos").transform;
 
-        // gramado em faixas
-        for (int i = 0; i < 8; i++)
+        // ---- torcida (3 cópias lado a lado, as laterais espelhadas) ----
+        crowdRoot = new GameObject("Torcida").transform;
+        crowdRoot.SetParent(root, false);
+        var crowdSprite = ProceduralArt.ToSprite(ProceduralArt.Crowd(1024, 384, 42));
+        const float crowdW = 24f;
+        const float crowdH = 9f;
+        for (int i = -1; i <= 1; i++)
         {
-            float y = -6f + i * 1.8f;
-            Color c = (i % 2 == 0) ? new Color(0.16f, 0.52f, 0.22f) : new Color(0.20f, 0.58f, 0.26f);
-            MakeSprite("Faixa" + i, squareSprite, c, new Vector2(0f, y + 0.9f), new Vector2(40f, 1.8f), -10, root);
+            var cs = MakeSprite("Torcida" + i, crowdSprite, Color.white,
+                                new Vector2(i * crowdW, BoardBase + BoardH + crowdH / 2f),
+                                new Vector2(crowdW, crowdH), -90, crowdRoot);
+            cs.flipX = (i != 0);
         }
 
-        // rede do gol
-        MakeSprite("Rede", squareSprite, new Color(0.05f, 0.2f, 0.1f, 0.55f), GoalCenter, new Vector2(GoalW, GoalH), -5, root);
-        for (float x = -GoalW / 2f + 0.5f; x < GoalW / 2f; x += 0.5f)
-            MakeSprite("RedeV", squareSprite, new Color(1f, 1f, 1f, 0.18f), new Vector2(x, GoalCenter.y), new Vector2(0.03f, GoalH), -4, root);
-        for (float y = GoalCenter.y - GoalH / 2f + 0.5f; y < GoalCenter.y + GoalH / 2f; y += 0.5f)
-            MakeSprite("RedeH", squareSprite, new Color(1f, 1f, 1f, 0.18f), new Vector2(0f, y), new Vector2(GoalW, 0.03f), -4, root);
+        // ---- placas de publicidade ----
+        var boardSprite = ProceduralArt.ToSprite(ProceduralArt.Boards(1600, 100));
+        const float boardW = 11.2f;
+        for (int i = -4; i <= 4; i++)
+            MakeSprite("Placa" + i, boardSprite, Color.white,
+                       new Vector2(i * boardW, BoardBase + BoardH / 2f), new Vector2(boardW, BoardH), -85, root);
+        MakeSprite("SombraPlaca", squareSprite, new Color(0f, 0f, 0f, 0.35f),
+                   new Vector2(0f, BoardBase - 0.1f), new Vector2(120f, 0.2f), -84, root);
 
-        // traves
-        float p = 0.18f;
-        MakeSprite("TraveEsq", squareSprite, Color.white, new Vector2(-GoalW / 2f - p / 2f, GoalCenter.y + p / 2f), new Vector2(p, GoalH + p), -3, root);
-        MakeSprite("TraveDir", squareSprite, Color.white, new Vector2(GoalW / 2f + p / 2f, GoalCenter.y + p / 2f), new Vector2(p, GoalH + p), -3, root);
-        MakeSprite("Trave", squareSprite, Color.white, new Vector2(0f, GoalCenter.y + GoalH / 2f + p / 2f), new Vector2(GoalW + 2f * p, p), -3, root);
+        // ---- gramado com listras em perspectiva (mais altas perto da câmera) ----
+        Color c1 = new Color(0.13f, 0.47f, 0.20f);
+        Color c2 = new Color(0.17f, 0.55f, 0.25f);
+        float edge = GoalLineY;
+        float h = 0.55f;
+        int idx = 0;
+        while (edge > -16f)
+        {
+            MakeSprite("Faixa" + idx, squareSprite, (idx % 2 == 0) ? c1 : c2,
+                       new Vector2(0f, edge - h / 2f), new Vector2(120f, h + 0.02f), -70, root);
+            edge -= h;
+            h *= 1.2f;
+            idx++;
+        }
+
+        // área atrás do gol (mais escura)
+        MakeSprite("AtrasDoGol", squareSprite, new Color(0.07f, 0.28f, 0.13f),
+                   new Vector2(0f, (GoalLineY + BoardBase) / 2f), new Vector2(120f, BoardBase - GoalLineY), -69, root);
+
+        // ---- linhas do campo ----
+        Color white = new Color(1f, 1f, 1f, 0.9f);
+        Line(root, new Vector2(-60f, GoalLineY), new Vector2(60f, GoalLineY), 0.08f, white, -60);      // linha de fundo
+        Line(root, new Vector2(-6.4f, -0.6f), new Vector2(6.4f, -0.6f), 0.07f, white, -60);            // pequena área
+        Line(root, new Vector2(-6.4f, -0.6f), new Vector2(-5.9f, GoalLineY), 0.07f, white, -60);
+        Line(root, new Vector2(6.4f, -0.6f), new Vector2(5.9f, GoalLineY), 0.07f, white, -60);
+        Line(root, new Vector2(-9.6f, -7.2f), new Vector2(-8.4f, GoalLineY), 0.08f, white, -60);       // grande área
+        Line(root, new Vector2(9.6f, -7.2f), new Vector2(8.4f, GoalLineY), 0.08f, white, -60);
+        Line(root, new Vector2(-9.6f, -7.2f), new Vector2(9.6f, -7.2f), 0.09f, white, -60);
 
         // marca do pênalti
-        MakeSprite("Marca", circleSprite, new Color(1f, 1f, 1f, 0.8f), BallStart + new Vector2(0f, -0.1f), new Vector2(0.25f, 0.25f), -2, root);
+        MakeSprite("Marca", circleSprite, new Color(1f, 1f, 1f, 0.9f),
+                   new Vector2(BallStart.x, BallStart.y - 0.3f), new Vector2(0.34f, 0.2f), -55, root);
 
-        // goleiro: corpo + cabeça
-        keeper = MakeSprite("Goleiro", squareSprite, new Color(0.95f, 0.75f, 0.1f), KeeperStart, new Vector2(1.1f, 1.7f), 3);
-        var head = MakeSprite("Cabeca", circleSprite, new Color(0.96f, 0.80f, 0.65f), Vector2.zero, Vector2.one, 4, keeper.transform);
-        head.transform.localPosition = new Vector3(0f, 0.62f, 0f);
-        head.transform.localScale = new Vector3(0.55f / 1.1f, 0.55f / 1.7f, 1f);
-        var gloveL = MakeSprite("LuvaE", circleSprite, new Color(0.9f, 0.2f, 0.2f), Vector2.zero, Vector2.one, 4, keeper.transform);
-        gloveL.transform.localPosition = new Vector3(-0.72f, 0.3f, 0f);
-        gloveL.transform.localScale = new Vector3(0.4f / 1.1f, 0.4f / 1.7f, 1f);
-        var gloveR = MakeSprite("LuvaD", circleSprite, new Color(0.9f, 0.2f, 0.2f), Vector2.zero, Vector2.one, 4, keeper.transform);
-        gloveR.transform.localPosition = new Vector3(0.72f, 0.3f, 0f);
-        gloveR.transform.localScale = new Vector3(0.4f / 1.1f, 0.4f / 1.7f, 1f);
+        // ---- rede do gol ----
+        var netSprite = ProceduralArt.ToSprite(ProceduralArt.Net(320, 120, 20));
+        var netSr = MakeSprite("Rede", netSprite, Color.white, GoalCenter, new Vector2(GoalW, GoalH), -30, root);
+        netT = netSr.transform;
+        netBaseScale = netT.localScale;
+        MakeSprite("RedeSombra", squareSprite, new Color(0f, 0f, 0f, 0.30f),
+                   new Vector2(0f, GoalCenter.y + GoalH / 2f - 0.3f), new Vector2(GoalW, 0.6f), -29, root);
 
-        // bola
-        ball = MakeSprite("Bola", circleSprite, Color.white, BallStart, new Vector2(BallSize, BallSize), 5);
+        // ---- traves (branco com um sombreado fino para dar volume) ----
+        float p = PostW;
+        Color shade = new Color(0.72f, 0.76f, 0.84f);
+        MakeSprite("TraveEsq", squareSprite, Color.white,
+                   new Vector2(-GoalW / 2f - p / 2f, GoalCenter.y + p / 2f), new Vector2(p, GoalH + p), -20, root);
+        MakeSprite("TraveEsqSombra", squareSprite, shade,
+                   new Vector2(-GoalW / 2f - 0.03f, GoalCenter.y + p / 2f), new Vector2(0.06f, GoalH + p), -19, root);
+        MakeSprite("TraveDir", squareSprite, Color.white,
+                   new Vector2(GoalW / 2f + p / 2f, GoalCenter.y + p / 2f), new Vector2(p, GoalH + p), -20, root);
+        MakeSprite("TraveDirSombra", squareSprite, shade,
+                   new Vector2(GoalW / 2f + 0.03f, GoalCenter.y + p / 2f), new Vector2(0.06f, GoalH + p), -19, root);
+        MakeSprite("Trave", squareSprite, Color.white,
+                   new Vector2(0f, GoalCenter.y + GoalH / 2f + p / 2f), new Vector2(GoalW + 2f * p, p), -20, root);
+        MakeSprite("TraveSombra", squareSprite, shade,
+                   new Vector2(0f, GoalCenter.y + GoalH / 2f + 0.03f), new Vector2(GoalW, 0.06f), -19, root);
+
+        // ---- sombras ----
+        ballShadow = MakeSprite("SombraBola", circleSprite, new Color(0f, 0f, 0f, 0.35f),
+                                new Vector2(BallStart.x + 0.05f, BallStart.y - 0.3f), new Vector2(0.6f, 0.2f), -40, root);
+        keeperShadow = MakeSprite("SombraGoleiro", circleSprite, new Color(0f, 0f, 0f, 0.35f),
+                                  new Vector2(KeeperStart.x, GoalLineY - 0.02f), new Vector2(1.0f, 0.28f), -38, root);
+
+        BuildKeeper();
+
+        // ---- bola ----
+        ballTex = ProceduralArt.Ball(160);
+        ball = MakeSprite("Bola", ProceduralArt.ToSprite(ballTex), Color.white, BallStart, new Vector2(BallSize, BallSize), 20);
+
+        // ---- mira (só aparece com mouse) ----
+        reticle = MakeSprite("Mira", ringSprite, new Color(1f, 1f, 1f, 0.85f), Vector2.zero, new Vector2(0.6f, 0.6f), 45, root);
+        reticleDot = MakeSprite("MiraPonto", circleSprite, new Color(1f, 1f, 1f, 0.9f), Vector2.zero, new Vector2(0.1f, 0.1f), 46, root);
+        reticle.enabled = false;
+        reticleDot.enabled = false;
+
+        // ---- escurecimento nas bordas da tela (filho da câmera) ----
+        if (cam != null)
+        {
+            vignetteSprite = ProceduralArt.ToSprite(ProceduralArt.Vignette(128, 72));
+            var v = MakeSprite("Vinheta", vignetteSprite, Color.white, Vector2.zero, Vector2.one, 100);
+            vignetteT = v.transform;
+            vignetteT.SetParent(cam.transform, false);
+            vignetteT.localPosition = new Vector3(0f, 0f, 10f);
+            vignetteT.localRotation = Quaternion.identity;
+        }
+    }
+
+    void BuildKeeper()
+    {
+        keeperRoot = new GameObject("Goleiro").transform;
+        keeperRoot.position = KeeperStart;
+        Transform k = keeperRoot;
+
+        Color jersey = new Color(0.98f, 0.80f, 0.12f);
+        Color stripe = new Color(0.90f, 0.52f, 0.08f);
+        Color shorts = new Color(0.10f, 0.13f, 0.30f);
+        Color skin = new Color(0.96f, 0.78f, 0.62f);
+        Color hair = new Color(0.20f, 0.12f, 0.08f);
+        Color boot = new Color(0.08f, 0.08f, 0.10f);
+        Color glove = new Color(0.95f, 0.25f, 0.22f);
+        Color eye = new Color(0.10f, 0.10f, 0.12f);
+
+        // pernas (o pivô fica no quadril; a perna pende para baixo quando o ângulo é 0 e pode esticar para defender)
+        legL = new GameObject("QuadrilE").transform;
+        legL.SetParent(k, false);
+        legL.localPosition = new Vector3(-0.19f, -0.50f, 0f);
+        legR = new GameObject("QuadrilD").transform;
+        legR.SetParent(k, false);
+        legR.localPosition = new Vector3(0.19f, -0.50f, 0f);
+        sockL = MakeSprite("MeiaE", roundSprite, jersey, new Vector2(0f, -0.16f), new Vector2(0.24f, 0.42f), 10, legL).transform;
+        bootL = MakeSprite("ChuteiraE", roundSprite, boot, new Vector2(-0.02f, -0.30f), new Vector2(0.32f, 0.16f), 11, legL).transform;
+        sockR = MakeSprite("MeiaD", roundSprite, jersey, new Vector2(0f, -0.16f), new Vector2(0.24f, 0.42f), 10, legR).transform;
+        bootR = MakeSprite("ChuteiraD", roundSprite, boot, new Vector2(0.02f, -0.30f), new Vector2(0.32f, 0.16f), 11, legR).transform;
+        sockBase = sockL.localScale;
+        MakeSprite("ShortE", roundSprite, shorts, new Vector2(-0.18f, -0.36f), new Vector2(0.34f, 0.46f), 12, k);
+        MakeSprite("ShortD", roundSprite, shorts, new Vector2(0.18f, -0.36f), new Vector2(0.34f, 0.46f), 12, k);
+
+        // tronco
+        MakeSprite("Tronco", roundSprite, jersey, new Vector2(0f, 0.16f), new Vector2(0.84f, 0.86f), 13, k);
+        MakeSprite("FaixaCamisa", squareSprite, stripe, new Vector2(0f, 0.02f), new Vector2(0.78f, 0.10f), 14, k);
+
+        // braços (o pivô fica no ombro; o braço pende para baixo quando o ângulo é 0)
+        armL = new GameObject("OmbroE").transform;
+        armL.SetParent(k, false);
+        armL.localPosition = new Vector3(-0.47f, 0.50f, 0f);
+        armR = new GameObject("OmbroD").transform;
+        armR.SetParent(k, false);
+        armR.localPosition = new Vector3(0.47f, 0.50f, 0f);
+        armSpL = MakeSprite("BracoE", roundSprite, jersey, new Vector2(0f, -0.27f), new Vector2(0.22f, 0.58f), 15, armL).transform;
+        gloveL = MakeSprite("LuvaE", circleSprite, glove, new Vector2(0f, -0.62f), new Vector2(0.32f, 0.32f), 16, armL).transform;
+        armSpR = MakeSprite("BracoD", roundSprite, jersey, new Vector2(0f, -0.27f), new Vector2(0.22f, 0.58f), 15, armR).transform;
+        gloveR = MakeSprite("LuvaD", circleSprite, glove, new Vector2(0f, -0.62f), new Vector2(0.32f, 0.32f), 16, armR).transform;
+        armSpBase = armSpL.localScale;
+
+        // cabeça
+        MakeSprite("Cabelo", circleSprite, hair, new Vector2(0f, 0.69f), new Vector2(0.54f, 0.50f), 17, k);
+        MakeSprite("Cabeca", circleSprite, skin, new Vector2(0f, 0.63f), new Vector2(0.48f, 0.48f), 18, k);
+        MakeSprite("OlhoE", circleSprite, eye, new Vector2(-0.09f, 0.64f), new Vector2(0.07f, 0.07f), 19, k);
+        MakeSprite("OlhoD", circleSprite, eye, new Vector2(0.09f, 0.64f), new Vector2(0.07f, 0.07f), 19, k);
+
+        SetArms(-55f, 55f);
+    }
+
+    void SetArms(float left, float right)
+    {
+        armL.localRotation = Quaternion.Euler(0f, 0f, left);
+        armR.localRotation = Quaternion.Euler(0f, 0f, right);
+    }
+
+    void SetLegs(float left, float right)
+    {
+        legL.localRotation = Quaternion.Euler(0f, 0f, left);
+        legR.localRotation = Quaternion.Euler(0f, 0f, right);
+    }
+
+    // f = 1 é o membro parado; maior que 1 estica (o braço/perna alonga e a luva/chuteira acompanha, sem deformar)
+    static void StretchLimb(Transform limb, Transform end, Vector3 baseScale, float limbY, float endY, float f)
+    {
+        limb.localPosition = new Vector3(limb.localPosition.x, limbY * f, 0f);
+        limb.localScale = new Vector3(baseScale.x, baseScale.y * f, 1f);
+        end.localPosition = new Vector3(end.localPosition.x, endY * f, 0f);
+    }
+
+    void SetArmStretch(float left, float right)
+    {
+        StretchLimb(armSpL, gloveL, armSpBase, -0.27f, -0.62f, left);
+        StretchLimb(armSpR, gloveR, armSpBase, -0.27f, -0.62f, right);
+    }
+
+    void SetLegStretch(float left, float right)
+    {
+        StretchLimb(sockL, bootL, sockBase, -0.16f, -0.30f, left);
+        StretchLimb(sockR, bootR, sockBase, -0.16f, -0.30f, right);
+    }
+
+    // goleiro em pé, relaxado
+    void ResetKeeperLimbs()
+    {
+        SetArms(-55f, 55f);
+        SetLegs(0f, 0f);
+        SetArmStretch(1f, 1f);
+        SetLegStretch(1f, 1f);
     }
 
     static Sprite MakeSquareSprite()
@@ -140,25 +412,39 @@ public class PenaltyGame : MonoBehaviour
         return Sprite.Create(tex, new Rect(0, 0, 4, 4), new Vector2(0.5f, 0.5f), 4f);
     }
 
-    static Sprite MakeCircleSprite()
+    // ---------- Áudio ----------
+    void SetupAudio()
     {
-        const int N = 128;
-        var tex = new Texture2D(N, N, TextureFormat.RGBA32, false);
-        tex.filterMode = FilterMode.Bilinear;
-        float r = N / 2f;
-        var px = new Color[N * N];
-        for (int y = 0; y < N; y++)
-            for (int x = 0; x < N; x++)
-            {
-                float d = Vector2.Distance(new Vector2(x + 0.5f, y + 0.5f), new Vector2(r, r)) / r;
-                float a = Mathf.Clamp01((1f - d) * r * 0.5f);      // borda suave
-                float edge = Mathf.InverseLerp(0.82f, 0.9f, d);    // contorno escuro
-                Color c = Color.Lerp(Color.white, new Color(0.15f, 0.15f, 0.15f), edge);
-                px[y * N + x] = new Color(c.r, c.g, c.b, a);
-            }
-        tex.SetPixels(px);
-        tex.Apply();
-        return Sprite.Create(tex, new Rect(0, 0, N, N), new Vector2(0.5f, 0.5f), N);
+        if (cam != null && cam.GetComponent<AudioListener>() == null) cam.gameObject.AddComponent<AudioListener>();
+
+        sfx = gameObject.AddComponent<AudioSource>();
+        sfx.playOnAwake = false;
+        sfx.spatialBlend = 0f;
+
+        ambience = gameObject.AddComponent<AudioSource>();
+        ambience.playOnAwake = false;
+        ambience.loop = true;
+        ambience.volume = 0.22f;
+        ambience.spatialBlend = 0f;
+
+        clipKick = SoundSynth.Kick();
+        clipGoal = SoundSynth.Goal();
+        clipSave = SoundSynth.Save();
+        clipMiss = SoundSynth.Miss();
+        clipWhistle = SoundSynth.Whistle();
+        clipClick = SoundSynth.Click();
+        clipCrowd = SoundSynth.CrowdLoop();
+
+        ambience.clip = clipCrowd;
+        ambience.Play();
+
+        muted = PlayerPrefs.GetInt("muted", 0) == 1;
+        AudioListener.volume = muted ? 0f : 1f;
+    }
+
+    void Play(AudioClip c, float volume = 1f)
+    {
+        if (c != null && sfx != null) sfx.PlayOneShot(c, volume);
     }
 
     // ---------- Fluxo do jogo ----------
@@ -166,15 +452,21 @@ public class PenaltyGame : MonoBehaviour
     {
         state = s;
         stateStart = Time.time;
+        aimTouching = false;
     }
 
     void ResetRound()
     {
         ball.transform.position = BallStart;
+        ball.transform.rotation = Quaternion.identity;
         ball.transform.localScale = new Vector3(BallSize, BallSize, 1f);
-        keeper.transform.position = KeeperStart;
-        keeper.transform.rotation = Quaternion.identity;
+        keeperRoot.position = KeeperStart;
+        keeperRoot.rotation = Quaternion.identity;
+        ResetKeeperLimbs();
         shotT = 0f;
+        ballVel = Vector2.zero;
+        ballGravity = 0f;
+        ballShrink = false;
     }
 
     void StartGame()
@@ -183,14 +475,24 @@ public class PenaltyGame : MonoBehaviour
         if (playerName.Length == 0) playerName = "Jogador" + Random.Range(100, 999);
         PlayerPrefs.SetString("playerName", playerName);
         score = 0;
+        isRecord = false;
         submitStatus = "";
         ResetRound();
+        Play(clipWhistle, 0.5f);
         SetState(State.Aiming);
     }
 
     void EndGame()
     {
+        isRecord = score > best && score > 0;
+        if (isRecord)
+        {
+            best = score;
+            PlayerPrefs.SetInt("bestScore", best);
+        }
         SetState(State.GameOver);
+        ResetRound();
+        Play(clipWhistle, 0.5f);
         submitStatus = "Enviando pontuação...";
         if (DreamloLeaderboard.Instance == null)
         {
@@ -227,20 +529,124 @@ public class PenaltyGame : MonoBehaviour
 
     static float ZoneCenter(int z) { return (z - 1) * (GoalW / 3f); }
 
-    void Shoot(Vector2 target)
+    // Onde o toque caiu: dentro do gol, na grama entre as traves (a bola quica e entra),
+    // em cima da trave/travessão ou fora.
+    ShotKind ClassifyShot(Vector2 t)
     {
-        shotTarget = target;
-        shotOnTarget = Mathf.Abs(target.x - GoalCenter.x) <= GoalW / 2f &&
-                       Mathf.Abs(target.y - GoalCenter.y) <= GoalH / 2f;
+        float ax = Mathf.Abs(t.x);
+        float postX = GoalW / 2f + PostW / 2f;                       // centro de cada trave
+        float barY = GoalCenter.y + GoalH / 2f + PostW / 2f;         // centro do travessão
+        float hit = PostW / 2f + PostHitMargin;                      // meia espessura + folga
+        bool onPost = Mathf.Abs(ax - postX) <= hit && t.y >= GoalLineY && t.y <= barY + hit;
+        bool onBar = ax <= postX + hit && Mathf.Abs(t.y - barY) <= hit;
+        if (onPost || onBar) return ShotKind.Post;
 
-        // decisão do goleiro
-        if (Random.value < GuessChance())
+        bool insideX = ax <= GoalW / 2f;
+        if (insideX && t.y >= GoalLineY && t.y <= GoalCenter.y + GoalH / 2f) return ShotKind.Goal;
+        if (insideX && t.y < GoalLineY) return ShotKind.Bounce;
+        return ShotKind.Out;
+    }
+
+    static Vector2 Rot(Vector2 v, float deg)
+    {
+        float r = deg * Mathf.Deg2Rad;
+        float c = Mathf.Cos(r), s = Mathf.Sin(r);
+        return new Vector2(v.x * c - v.y * s, v.x * s + v.y * c);
+    }
+
+    static Vector2 ClampKeeper(Vector2 p)
+    {
+        return new Vector2(Mathf.Clamp(p.x, -KeeperMaxX, KeeperMaxX), Mathf.Clamp(p.y, KeeperStart.y, KeeperMaxY));
+    }
+
+    static float LeanFor(Vector2 root, Vector2 contact)
+    {
+        return Mathf.Clamp(-(contact.x - root.x) * 6f, -14f, 14f);
+    }
+
+    // Define a pose final do goleiro. O goleiro fica sempre na linha do gol: só desliza de lado e salta um pouco.
+    // 'contact' é onde a mão (bola alta/média) ou o pé (bola baixa) precisa chegar: a própria bola numa defesa,
+    // ou o ponto para onde ele tenta ir quando não alcança. A chance de defender não muda: é decidida em Shoot().
+    void PlanKeeper(Vector2 contact, bool reaches)
+    {
+        bool foot = contact.y < LowPoseMaxY;
+        float lim = (foot ? LegLenMax : ArmLenMax) - 0.1f;
+
+        Vector2 root = ClampKeeper(keeperTarget);
+        bool right = contact.x >= root.x;
+        Vector2 off = foot ? new Vector2(right ? 0.19f : -0.19f, -0.50f)      // quadril
+                           : new Vector2(right ? 0.47f : -0.47f, 0.50f);      // ombro
+        float leanK = foot ? -0.5f : 1f;
+
+        if (reaches)
         {
-            keeperTarget = target + new Vector2(Random.Range(-0.9f, 0.9f), Random.Range(-0.5f, 0.5f));
+            // numa defesa o corpo chega só até onde a mão/pé encosta na bola
+            for (int i = 0; i < 4; i++)
+            {
+                Vector2 dr = contact - (root + Rot(off, LeanFor(root, contact) * leanK));
+                float dl = dr.magnitude;
+                if (dl <= lim) break;
+                root = ClampKeeper(root + dr * (1f - lim / dl));
+            }
+        }
+
+        float lean = LeanFor(root, contact) * leanK;
+        Vector2 d = contact - (root + Rot(off, lean));
+        float dist = d.magnitude;
+        float local = Mathf.Atan2(d.x, -d.y) * Mathf.Rad2Deg - lean;     // ângulo do membro dentro do corpo (0 = pendurado)
+
+        poseRoot = root;
+        poseLean = lean;
+        poseArmL = -55f; poseArmR = 55f; poseLegL = 0f; poseLegR = 0f;
+        poseArmLExt = 1f; poseArmRExt = 1f; poseLegLExt = 1f; poseLegRExt = 1f;
+
+        if (foot)
+        {
+            local = Mathf.Clamp(Mathf.DeltaAngle(0f, local), -105f, 105f);   // a perna nunca sobe muito acima do quadril
+            float f = Mathf.Clamp((dist - 0.08f) / 0.30f, 1f, (LegLenMax - 0.08f) / 0.30f);
+            if (right) { poseLegR = local; poseLegRExt = f; }
+            else { poseLegL = local; poseLegLExt = f; }
+            poseArmL = -68f; poseArmR = 68f;                               // braços abertos para equilibrar
         }
         else
         {
-            int z = ZoneOf(target.x);
+            if (dist < 0.6f)
+            {
+                // o ponto está colado no corpo: salta com os dois braços abertos
+                poseArmL = -100f; poseArmR = 100f;
+            }
+            else
+            {
+                float rest = right ? 55f : -55f;
+                local = rest + Mathf.DeltaAngle(rest, local);              // gira pelo caminho mais curto a partir da posição parada
+                float f = Mathf.Clamp((dist - 0.16f) / 0.62f, 1f, (ArmLenMax - 0.16f) / 0.62f);
+                if (right) { poseArmR = local; poseArmRExt = f; }
+                else { poseArmL = local; poseArmLExt = f; }
+            }
+        }
+    }
+
+    void Shoot(Vector2 target)
+    {
+        shotKind = ClassifyShot(target);
+        shotOnTarget = shotKind == ShotKind.Goal || shotKind == ShotKind.Bounce;
+        bounceDone = false;
+        bounceSpot = target;
+
+        // Ponto em que a bola chega ao gol. Na grama ela quica no ponto tocado e entra rasteira no mesmo x:
+        // para o goleiro é igual a um chute baixo naquele lugar (mesma chance de defender).
+        Vector2 entry = target;
+        if (shotKind == ShotKind.Bounce) entry = new Vector2(target.x, GoalLineY + BounceEntryHeight);
+        shotTarget = entry;
+
+        // decisão do goleiro (mesma regra de antes)
+        if (Random.value < GuessChance())
+        {
+            keeperTarget = entry + new Vector2(Random.Range(-0.9f, 0.9f), Random.Range(-0.5f, 0.5f));
+        }
+        else
+        {
+            int z = ZoneOf(entry.x);
             int other = (z + Random.Range(1, 3)) % 3;   // qualquer zona diferente
             keeperTarget = new Vector2(ZoneCenter(other) + Random.Range(-1f, 1f),
                                        GoalCenter.y + Random.Range(-0.8f, 0.8f));
@@ -248,67 +654,563 @@ public class PenaltyGame : MonoBehaviour
         keeperTarget.x = Mathf.Clamp(keeperTarget.x, -GoalW / 2f + 0.5f, GoalW / 2f - 0.5f);
         keeperTarget.y = Mathf.Clamp(keeperTarget.y, GoalCenter.y - GoalH / 2f + 0.6f, GoalCenter.y + GoalH / 2f - 0.3f);
 
-        shotSaved = shotOnTarget && Vector2.Distance(shotTarget, keeperTarget) < Reach();
+        shotSaved = shotOnTarget && Vector2.Distance(entry, keeperTarget) < Reach();
+        PlanKeeper(shotSaved ? entry : keeperTarget, shotSaved);
+
         shotT = 0f;
+        keeperFrom = keeperRoot.position;
+        ballGround = new Vector2(BallStart.x, BallStart.y - 0.3f);
+        trailTimer = 0f;
+
+        // chute: som + poeira
+        Play(clipKick, 0.9f);
+        for (int i = 0; i < 7; i++)
+        {
+            float a = Random.Range(0f, Mathf.PI * 2f);
+            Spawn(BallStart + new Vector2(0f, -0.3f), new Vector2(Mathf.Cos(a), Mathf.Sin(a) * 0.5f) * Random.Range(0.6f, 1.6f),
+                  new Color(0.85f, 0.95f, 0.8f, 0.55f), Random.Range(0.12f, 0.22f), 0.45f, 0f, 2f, 1.5f, true, 1f);
+        }
         SetState(State.Shooting);
     }
 
+    // a bola toca a grama: poeira, marca no gramado e um "tum"
+    void BounceFx()
+    {
+        Play(clipKick, 0.35f);
+        SpawnRing(bounceSpot, new Color(1f, 1f, 1f, 0.55f), 1.1f, 0.28f);
+        for (int i = 0; i < 8; i++)
+        {
+            float a = Random.Range(0f, Mathf.PI * 2f);
+            Spawn(bounceSpot + new Vector2(0f, -0.1f), new Vector2(Mathf.Cos(a) * 1.4f, Mathf.Abs(Mathf.Sin(a)) * 1.2f) * Random.Range(0.6f, 1.4f),
+                  new Color(0.85f, 0.95f, 0.8f, 0.6f), Random.Range(0.12f, 0.24f), 0.45f, 0f, 2f, 1.5f, true, 1f);
+        }
+    }
+
+    void BeginResult()
+    {
+        ballGravity = 0f;
+        ballShrink = false;
+
+        if (shotKind == ShotKind.Post)
+        {
+            resultText = "NA TRAVE!";
+            resultKind = 3;
+            Play(clipSave, 0.6f);
+            shake = 0.10f;
+            SpawnRing(shotTarget, new Color(1f, 0.95f, 0.7f, 0.95f), 1.8f, 0.35f);
+            for (int i = 0; i < 8; i++)
+            {
+                float a = Random.Range(0f, Mathf.PI * 2f);
+                Spawn(shotTarget, new Vector2(Mathf.Cos(a), Mathf.Sin(a)) * Random.Range(1.5f, 4f),
+                      new Color(1f, 1f, 0.8f, 0.9f), 0.09f, 0.3f, 0f, 3f, -0.5f, true, 1f);
+            }
+            float barY = GoalCenter.y + GoalH / 2f + PostW / 2f;
+            float hit = PostW / 2f + PostHitMargin;
+            if (Mathf.Abs(shotTarget.y - barY) <= hit)
+            {
+                // travessão: a bola sobe e se afasta
+                ballVel = new Vector2(Random.Range(-2.5f, 2.5f), Random.Range(3.5f, 5f));
+                ballShrink = true;
+            }
+            else
+            {
+                // poste: a bola volta para o lado de fora e cai
+                float side = shotTarget.x >= 0f ? 1f : -1f;
+                ballVel = new Vector2(side * Random.Range(2.5f, 4f), Random.Range(0.5f, 2.5f));
+                ballGravity = 9f;
+            }
+        }
+        else if (!shotOnTarget)
+        {
+            resultText = "PRA FORA!";
+            resultKind = 2;
+            Play(clipMiss, 0.55f);
+            ballVel = (shotTarget - BallStart).normalized * 5f;
+            ballShrink = true;
+        }
+        else if (shotSaved)
+        {
+            resultText = "DEFENDEU!";
+            resultKind = 1;
+            Play(clipSave, 0.95f);
+            shake = 0.09f;
+            SpawnRing(shotTarget, new Color(0.7f, 0.9f, 1f, 0.9f), 2.0f, 0.4f);
+            for (int i = 0; i < 10; i++)
+            {
+                float a = Random.Range(0f, Mathf.PI * 2f);
+                Spawn(shotTarget, new Vector2(Mathf.Cos(a), Mathf.Sin(a)) * Random.Range(2f, 5f),
+                      new Color(1f, 1f, 0.8f, 0.9f), 0.10f, 0.35f, 0f, 3f, -0.5f, true, 1f);
+            }
+            float side = (shotTarget.x >= poseRoot.x) ? 1f : -1f;
+            ballVel = new Vector2(side * Random.Range(2.5f, 4.5f), Random.Range(2f, 4f));
+            ballGravity = 12f;
+        }
+        else
+        {
+            score++;
+            resultText = "GOOOL!";
+            resultKind = 0;
+            Play(clipGoal, 0.7f);
+            shake = 0.14f;
+            netPulse = 1f;
+            crowdPulse = 1f;
+            goalFlash = 1.6f;
+            ballVel = Vector2.zero;
+            SpawnRing(shotTarget, new Color(1f, 0.88f, 0.25f, 0.95f), 3.2f, 0.6f);
+            Confetti(shotTarget, 36, 5f);
+            ConfettiRain(50);
+        }
+        SetState(State.Result);
+    }
+
+    // ---------- Efeitos ----------
+    void Spawn(Vector2 pos, Vector2 vel, Color color, float size, float life, float gravity, float drag, float growth, bool round, float tall)
+    {
+        Fx f = null;
+        for (int i = 0; i < fxPool.Count; i++)
+        {
+            if (!fxPool[i].active) { f = fxPool[i]; break; }
+        }
+        if (f == null)
+        {
+            if (fxPool.Count >= 200) return;
+            f = new Fx();
+            var go = new GameObject("Fx");
+            go.transform.SetParent(fxRoot, false);
+            f.t = go.transform;
+            f.sr = go.AddComponent<SpriteRenderer>();
+            f.sr.sortingOrder = 40;
+            fxPool.Add(f);
+        }
+        f.active = true;
+        f.age = 0f;
+        f.life = life;
+        f.vel = vel;
+        f.rotVel = Random.Range(-420f, 420f);
+        f.gravity = gravity;
+        f.drag = drag;
+        f.growth = growth;
+        f.sx = size;
+        f.sy = size * tall;
+        f.color = color;
+        f.sr.sprite = round ? circleSprite : squareSprite;
+        f.sr.color = color;
+        f.sr.enabled = true;
+        f.t.position = new Vector3(pos.x, pos.y, 0f);
+        f.t.rotation = Quaternion.Euler(0f, 0f, Random.Range(0f, 360f));
+        f.t.localScale = new Vector3(f.sx, f.sy, 1f);
+    }
+
+    void SpawnRing(Vector2 pos, Color color, float maxSize, float life)
+    {
+        RingFx r = null;
+        for (int i = 0; i < ringPool.Count; i++)
+        {
+            if (!ringPool[i].active) { r = ringPool[i]; break; }
+        }
+        if (r == null)
+        {
+            if (ringPool.Count >= 10) return;
+            r = new RingFx();
+            var go = new GameObject("Anel");
+            go.transform.SetParent(fxRoot, false);
+            r.t = go.transform;
+            r.sr = go.AddComponent<SpriteRenderer>();
+            r.sr.sprite = ringSprite;
+            r.sr.sortingOrder = 41;
+            ringPool.Add(r);
+        }
+        r.active = true;
+        r.age = 0f;
+        r.life = life;
+        r.maxSize = maxSize;
+        r.color = color;
+        r.sr.enabled = true;
+        r.sr.color = color;
+        r.t.position = new Vector3(pos.x, pos.y, 0f);
+        r.t.localScale = new Vector3(0.2f * maxSize, 0.2f * maxSize, 1f);
+    }
+
+    void Confetti(Vector2 pos, int n, float speed)
+    {
+        for (int i = 0; i < n; i++)
+        {
+            float a = Random.Range(0f, Mathf.PI * 2f);
+            float sp = Random.Range(0.4f, 1f) * speed;
+            Vector2 v = new Vector2(Mathf.Cos(a) * sp, Mathf.Sin(a) * sp + speed * 0.4f);
+            Spawn(pos, v, ConfettiColors[Random.Range(0, ConfettiColors.Length)],
+                  0.13f, Random.Range(0.9f, 1.5f), 9f, 1.2f, 0f, false, 1.6f);
+        }
+    }
+
+    void ConfettiRain(int n)
+    {
+        if (cam == null) return;
+        float aspect = (float)Screen.width / Mathf.Max(1, Screen.height);
+        float halfW = cam.orthographicSize * aspect;
+        float top = cam.transform.position.y + cam.orthographicSize;
+        for (int i = 0; i < n; i++)
+        {
+            Vector2 pos = new Vector2(Random.Range(-halfW, halfW), top + Random.Range(0f, 2.5f));
+            Vector2 v = new Vector2(Random.Range(-1f, 1f), Random.Range(-3.5f, -1.5f));
+            Spawn(pos, v, ConfettiColors[Random.Range(0, ConfettiColors.Length)],
+                  0.14f, Random.Range(2.0f, 3.0f), 0.8f, 0.2f, 0f, false, 1.6f);
+        }
+    }
+
+    void UpdateFx(float dt)
+    {
+        for (int i = 0; i < fxPool.Count; i++)
+        {
+            Fx f = fxPool[i];
+            if (!f.active) continue;
+            f.age += dt;
+            if (f.age >= f.life)
+            {
+                f.active = false;
+                f.sr.enabled = false;
+                continue;
+            }
+            f.vel.y -= f.gravity * dt;
+            f.vel *= Mathf.Max(0f, 1f - f.drag * dt);
+            Vector3 p = f.t.position;
+            p.x += f.vel.x * dt;
+            p.y += f.vel.y * dt;
+            f.t.position = p;
+            f.t.Rotate(0f, 0f, f.rotVel * dt);
+            float k = f.age / f.life;
+            float sc = Mathf.Max(0.05f, 1f + f.growth * k);
+            f.t.localScale = new Vector3(f.sx * sc, f.sy * sc, 1f);
+            Color c = f.color;
+            c.a = f.color.a * (k < 0.6f ? 1f : (1f - k) / 0.4f);
+            f.sr.color = c;
+        }
+
+        for (int i = 0; i < ringPool.Count; i++)
+        {
+            RingFx r = ringPool[i];
+            if (!r.active) continue;
+            r.age += dt;
+            if (r.age >= r.life)
+            {
+                r.active = false;
+                r.sr.enabled = false;
+                continue;
+            }
+            float k = r.age / r.life;
+            float ease = 1f - (1f - k) * (1f - k);
+            float size = Mathf.Lerp(0.2f * r.maxSize, r.maxSize, ease);
+            r.t.localScale = new Vector3(size, size, 1f);
+            Color c = r.color;
+            c.a = r.color.a * (1f - k);
+            r.sr.color = c;
+        }
+    }
+
+    // ---------- Atualização por quadro ----------
     void Update()
     {
+        float dt = Time.deltaTime;
+        shake = Mathf.MoveTowards(shake, 0f, dt * 0.5f);
+        netPulse = Mathf.MoveTowards(netPulse, 0f, dt * 1.6f);
+        crowdPulse = Mathf.MoveTowards(crowdPulse, 0f, dt * 0.8f);
         FitCamera();
 
         switch (state)
         {
             case State.Aiming:
-                if (Time.time - stateStart > 0.15f && Pointer.current != null && Pointer.current.press.wasPressedThisFrame)
-                {
-                    Vector2 world = ScreenToWorld(Pointer.current.position.ReadValue());
-                    if (world.y > -1.5f) Shoot(world);   // ignora toques na parte de baixo
-                }
+            {
+                AnimateKeeperIdle();
+                float pulse = 1f + 0.04f * Mathf.Sin(Time.time * 5f);
+                ball.transform.localScale = new Vector3(BallSize * pulse, BallSize * pulse, 1f);
+                HandleAimInput();
+                UpdateReticle();
                 break;
+            }
 
             case State.Shooting:
-                shotT += Time.deltaTime / flightTime;
+            {
+                HideReticle();
+                shotT += dt / flightTime;
                 float t = Mathf.Clamp01(shotT);
                 float ease = 1f - (1f - t) * (1f - t);
-                Vector2 bp = Vector2.Lerp(BallStart, shotTarget, ease);
+                Vector2 bp;
+                if (shotKind == ShotKind.Bounce)
+                {
+                    // 1) voa até o ponto tocado na grama, 2) quica e entra rasteira no gol
+                    float tb = Mathf.Clamp((bounceSpot.y - BallStart.y) / (shotTarget.y - BallStart.y), 0.35f, 0.9f);
+                    if (ease < tb)
+                    {
+                        float a = ease / tb;
+                        bp = Vector2.Lerp(BallStart, bounceSpot, a);
+                        bp.y += Mathf.Sin(Mathf.PI * a) * 0.35f;
+                        ballGround = new Vector2(bp.x, Mathf.Lerp(BallStart.y - 0.3f, bounceSpot.y, a));
+                    }
+                    else
+                    {
+                        if (!bounceDone) { bounceDone = true; BounceFx(); }
+                        float s = Mathf.Clamp01((ease - tb) / (1f - tb));
+                        float gy = Mathf.Lerp(bounceSpot.y, GoalLineY, s);
+                        float h = BounceEntryHeight * s + 0.6f * Mathf.Sin(Mathf.PI * s) * (1f - 0.35f * s);
+                        bp = new Vector2(bounceSpot.x, gy + h);
+                        ballGround = new Vector2(bounceSpot.x, gy);
+                    }
+                }
+                else
+                {
+                    bp = Vector2.Lerp(BallStart, shotTarget, ease);
+                    bp.y += Mathf.Sin(Mathf.PI * t) * 0.35f;       // pequeno arco só visual
+                    ballGround = new Vector2(bp.x, Mathf.Lerp(BallStart.y - 0.3f, GoalLineY, ease));
+                }
                 ball.transform.position = bp;
                 float sc = Mathf.Lerp(BallSize, BallSize * 0.6f, t);
                 ball.transform.localScale = new Vector3(sc, sc, 1f);
-                ball.transform.Rotate(0f, 0f, 700f * Time.deltaTime);
+                ball.transform.Rotate(0f, 0f, 700f * dt);
 
-                // goleiro mergulha
-                float kt = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(shotT * 1.25f));
-                Vector2 kp = Vector2.Lerp(KeeperStart, keeperTarget, kt);
-                keeper.transform.position = kp;
-                float tilt = Mathf.Clamp((keeperTarget.x - KeeperStart.x) * -9f, -45f, 45f);
-                keeper.transform.rotation = Quaternion.Euler(0f, 0f, tilt * kt);
-
-                if (shotT >= 1f)
+                // rastro da bola
+                trailTimer -= dt;
+                if (trailTimer <= 0f)
                 {
-                    if (!shotOnTarget) { resultText = "PRA FORA!"; }
-                    else if (shotSaved) { resultText = "DEFENDEU!"; }
-                    else { score++; resultText = "GOOOL!"; }
-                    SetState(State.Result);
+                    trailTimer = 0.035f;
+                    Spawn(bp, Vector2.zero, new Color(1f, 1f, 1f, 0.35f), sc * 0.85f, 0.25f, 0f, 0f, -0.6f, true, 1f);
                 }
+
+                // goleiro defende sem sair do gol: desliza na linha, salta um pouco e estica a mão (bola alta/média) ou o pé (bola baixa)
+                float kp = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(shotT * 1.15f));
+                Vector2 kpos = Vector2.Lerp(keeperFrom, poseRoot, kp);
+                kpos.y += Mathf.Sin(Mathf.PI * kp) * 0.12f;
+                keeperRoot.position = new Vector3(kpos.x, kpos.y, 0f);
+                keeperRoot.rotation = Quaternion.Euler(0f, 0f, poseLean * kp);
+                SetArms(Mathf.Lerp(-55f, poseArmL, kp), Mathf.Lerp(55f, poseArmR, kp));
+                SetLegs(Mathf.Lerp(0f, poseLegL, kp), Mathf.Lerp(0f, poseLegR, kp));
+                SetArmStretch(Mathf.Lerp(1f, poseArmLExt, kp), Mathf.Lerp(1f, poseArmRExt, kp));
+                SetLegStretch(Mathf.Lerp(1f, poseLegLExt, kp), Mathf.Lerp(1f, poseLegRExt, kp));
+
+                if (shotT >= 1f) BeginResult();
                 break;
+            }
 
             case State.Result:
-                if (Time.time - stateStart > 1.0f)
+            {
+                HideReticle();
+                float rt = Time.time - stateStart;
+                if (resultKind == 0)
                 {
-                    if (resultText == "GOOOL!") { ResetRound(); SetState(State.Aiming); }
+                    // a bola cai na rede
+                    Vector3 p = ball.transform.position;
+                    p.y = Mathf.Max(p.y - 1.8f * dt, GoalLineY + 0.4f);
+                    ball.transform.position = p;
+                }
+                else
+                {
+                    // a bola é rebatida (defesa, trave) ou segue para fora
+                    ballVel.y -= ballGravity * dt;
+                    Vector3 p = ball.transform.position;
+                    p.x += ballVel.x * dt;
+                    p.y += ballVel.y * dt;
+                    ball.transform.position = p;
+                    ball.transform.Rotate(0f, 0f, 500f * dt);
+                    if (ballShrink)
+                    {
+                        float s2 = Mathf.Max(0.2f, ball.transform.localScale.x - 0.25f * dt);
+                        ball.transform.localScale = new Vector3(s2, s2, 1f);
+                    }
+                }
+
+                if (rt > (resultKind == 0 ? 1.15f : 1.0f))
+                {
+                    if (resultKind == 0) { ResetRound(); SetState(State.Aiming); }
                     else EndGame();
                 }
                 break;
+            }
+
+            default:
+                HideReticle();
+                AnimateKeeperIdle();
+                break;
+        }
+
+        UpdateScene(dt);
+        UpdateFx(dt);
+    }
+
+    void AnimateKeeperIdle()
+    {
+        float t = Time.time;
+        float sway = Mathf.Sin(t * 2.2f) * 0.45f;
+        float hop = Mathf.Abs(Mathf.Sin(t * 4.4f)) * 0.05f;
+        keeperRoot.position = new Vector3(KeeperStart.x + sway, KeeperStart.y + hop, 0f);
+        keeperRoot.rotation = Quaternion.Euler(0f, 0f, -sway * 4f);
+        float w = Mathf.Sin(t * 4.4f) * 6f;
+        SetArms(-55f + w, 55f - w);
+    }
+
+    // celular/toque: arrastar para mirar e soltar para chutar. PC: clique no gol.
+    static bool TouchLike()
+    {
+        return Application.isMobilePlatform || Pointer.current is Touchscreen;
+    }
+
+    // a mira fica um pouco acima do dedo para não ficar escondida embaixo dele
+    static float TouchAimOffsetPx()
+    {
+        return Mathf.Max(70f, Screen.height * 0.085f);
+    }
+
+    bool OverSoundButton(Vector2 screenPos)
+    {
+        Vector2 gp = new Vector2(screenPos.x / guiScale, (Screen.height - screenPos.y) / guiScale);
+        return soundRect.Contains(gp);
+    }
+
+    void HandleAimInput()
+    {
+        Pointer ptr = Pointer.current;
+        if (ptr == null) return;
+        bool ready = Time.time - stateStart > 0.15f;
+        Vector2 sp = ptr.position.ReadValue();
+
+        if (!TouchLike())
+        {
+            if (ready && ptr.press.wasPressedThisFrame)
+            {
+                Vector2 world = ScreenToWorld(sp);
+                if (!OverSoundButton(sp) && world.y > -1.5f) Shoot(world);   // ignora cliques embaixo e no botão de som
+            }
+            return;
+        }
+
+        if (ready && ptr.press.wasPressedThisFrame && !OverSoundButton(sp)) aimTouching = true;
+        if (!aimTouching) return;
+
+        touchAimWorld = ScreenToWorld(sp + new Vector2(0f, TouchAimOffsetPx()));
+        touchAimValid = touchAimWorld.y > -1.5f;           // soltar com o dedo lá embaixo cancela o chute
+        if (ptr.press.wasReleasedThisFrame)
+        {
+            aimTouching = false;
+            if (touchAimValid) Shoot(touchAimWorld);
+        }
+        else if (!ptr.press.isPressed)
+        {
+            aimTouching = false;
         }
     }
 
-    // Garante que o gol (largura 8) sempre caiba na tela, inclusive em celular na vertical
+    void UpdateReticle()
+    {
+        bool show = false;
+        if (aimTouching && touchAimValid)
+        {
+            float s = 0.85f + 0.06f * Mathf.Sin(Time.time * 6f);
+            reticle.transform.position = new Vector3(touchAimWorld.x, touchAimWorld.y, 0f);
+            reticle.transform.localScale = new Vector3(s, s, 1f);
+            reticleDot.transform.position = new Vector3(touchAimWorld.x, touchAimWorld.y, 0f);
+            show = true;
+        }
+        else if (!TouchLike() && Mouse.current != null)
+        {
+            Vector2 mp = Mouse.current.position.ReadValue();
+            if (mp.x >= 0f && mp.y >= 0f && mp.x <= Screen.width && mp.y <= Screen.height)
+            {
+                Vector2 w = ScreenToWorld(mp);
+                if (w.y > -1.5f)
+                {
+                    float s = 0.6f + 0.05f * Mathf.Sin(Time.time * 6f);
+                    reticle.transform.position = new Vector3(w.x, w.y, 0f);
+                    reticle.transform.localScale = new Vector3(s, s, 1f);
+                    reticleDot.transform.position = new Vector3(w.x, w.y, 0f);
+                    show = true;
+                }
+            }
+        }
+        reticle.enabled = show;
+        reticleDot.enabled = show;
+    }
+
+    void HideReticle()
+    {
+        if (reticle.enabled) reticle.enabled = false;
+        if (reticleDot.enabled) reticleDot.enabled = false;
+    }
+
+    // sombras, rede, torcida e flashes
+    void UpdateScene(float dt)
+    {
+        // sombra da bola
+        if (state == State.Result)
+        {
+            ballShadow.enabled = false;
+        }
+        else
+        {
+            ballShadow.enabled = true;
+            Vector2 bpos = ball.transform.position;
+            Vector2 ground = new Vector2(BallStart.x + 0.05f, BallStart.y - 0.3f);
+            float scale = 1f;
+            float alpha = 0.35f;
+            if (state == State.Shooting)
+            {
+                float t = Mathf.Clamp01(shotT);
+                ground = new Vector2(ballGround.x + 0.05f, ballGround.y);
+                float height = Mathf.Max(0f, bpos.y - ground.y);
+                scale = Mathf.Lerp(1f, 0.55f, t);
+                alpha = 0.35f / (1f + height * 0.2f);
+            }
+            ballShadow.transform.position = new Vector3(ground.x, ground.y, 0f);
+            ballShadow.transform.localScale = new Vector3(0.6f * scale, 0.2f * scale, 1f);
+            ballShadow.color = new Color(0f, 0f, 0f, alpha);
+        }
+
+        // sombra do goleiro
+        float up = Mathf.Max(0f, keeperRoot.position.y - KeeperStart.y);
+        keeperShadow.transform.position = new Vector3(keeperRoot.position.x, GoalLineY - 0.02f, 0f);
+        float ks = Mathf.Max(0.4f, 1f - up * 0.15f);
+        keeperShadow.transform.localScale = new Vector3(1.0f * ks, 0.28f * ks, 1f);
+        keeperShadow.color = new Color(0f, 0f, 0f, 0.35f / (1f + up * 0.3f));
+
+        // rede balança no gol
+        float wob = netPulse * Mathf.Sin(Time.time * 32f);
+        netT.localScale = new Vector3(netBaseScale.x * (1f + 0.035f * wob), netBaseScale.y * (1f + 0.05f * wob), 1f);
+        Vector2 pull = (shotTarget - GoalCenter) * 0.05f * netPulse * Mathf.Cos(Time.time * 26f);
+        netT.position = new Vector3(GoalCenter.x + pull.x, GoalCenter.y + pull.y, 0f);
+
+        // torcida pula
+        crowdRoot.localPosition = new Vector3(0f, Mathf.Abs(Mathf.Sin(Time.time * 13f)) * 0.18f * crowdPulse, 0f);
+
+        // flashes de câmera na arquibancada
+        if (goalFlash > 0f && cam != null)
+        {
+            goalFlash -= dt;
+            flashTimer -= dt;
+            if (flashTimer <= 0f)
+            {
+                flashTimer = 0.07f;
+                float aspect = (float)Screen.width / Mathf.Max(1, Screen.height);
+                float halfW = cam.orthographicSize * aspect;
+                float top = cam.transform.position.y + cam.orthographicSize;
+                Vector2 pos = new Vector2(Random.Range(-halfW, halfW), Random.Range(BoardBase + BoardH + 0.3f, Mathf.Max(BoardBase + BoardH + 0.8f, top - 0.2f)));
+                Spawn(pos, Vector2.zero, new Color(1f, 1f, 0.9f, 0.95f), 0.14f, 0.14f, 0f, 0f, 2.5f, true, 1f);
+            }
+        }
+    }
+
+    // O gol (largura 8) sempre cabe na tela, inclusive em celular na vertical
     void FitCamera()
     {
         if (cam == null) return;
         float aspect = (float)Screen.width / Mathf.Max(1, Screen.height);
-        cam.orthographicSize = Mathf.Max(5f, 5.4f / aspect);
+        cam.orthographicSize = Mathf.Max(5.6f, 5.8f / aspect);
+        Vector2 off = shake > 0f ? Random.insideUnitCircle * shake : Vector2.zero;
+        cam.transform.position = new Vector3(off.x, CamY + off.y, -10f);
+
+        if (vignetteT != null && vignetteSprite != null)
+        {
+            float hh = cam.orthographicSize * 2f * 1.02f;
+            float ww = hh * aspect;
+            Vector3 b = vignetteSprite.bounds.size;
+            vignetteT.localScale = new Vector3(ww / b.x, hh / b.y, 1f);
+        }
     }
 
     Vector2 ScreenToWorld(Vector2 screenPos)
@@ -320,117 +1222,369 @@ public class PenaltyGame : MonoBehaviour
     // ---------- Interface ----------
     void EnsureStyles()
     {
-        if (title != null) return;
-        title = new GUIStyle(GUI.skin.label) { fontSize = 80, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter };
-        title.normal.textColor = Color.white;
-        big = new GUIStyle(GUI.skin.label) { fontSize = 84, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter };
-        big.normal.textColor = new Color(1f, 0.9f, 0.2f);
-        hud = new GUIStyle(GUI.skin.label) { fontSize = 40, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleLeft };
-        hud.normal.textColor = Color.white;
-        small = new GUIStyle(GUI.skin.label) { fontSize = 28, alignment = TextAnchor.MiddleCenter };
-        small.normal.textColor = Color.white;
-        field = new GUIStyle(GUI.skin.textField) { fontSize = 32, alignment = TextAnchor.MiddleCenter };
-        button = new GUIStyle(GUI.skin.button) { fontSize = 34, fontStyle = FontStyle.Bold };
-        rowStyle = new GUIStyle(GUI.skin.label) { fontSize = 28, alignment = TextAnchor.MiddleLeft };
+        if (stylesReady) return;
+        stylesReady = true;
+
+        textStyle = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, fontStyle = FontStyle.Bold, wordWrap = false };
+        textStyle.normal.textColor = Color.white;
+
+        var card = ProceduralArt.RoundedRect(64, 64, 26f, new Color(0.08f, 0.12f, 0.26f, 0.90f), new Color(0.03f, 0.05f, 0.14f, 0.92f));
+        cardStyle = new GUIStyle(GUI.skin.box) { border = new RectOffset(26, 26, 26, 26) };
+        cardStyle.normal.background = card;
+
+        var pill = ProceduralArt.RoundedRect(64, 64, 28f, new Color(0.05f, 0.08f, 0.18f, 0.80f), new Color(0.02f, 0.04f, 0.10f, 0.80f));
+        pillStyle = new GUIStyle(GUI.skin.box) { border = new RectOffset(28, 28, 28, 28) };
+        pillStyle.normal.background = pill;
+
+        var row = ProceduralArt.RoundedRect(32, 32, 10f, new Color(1f, 1f, 1f, 0.07f), new Color(1f, 1f, 1f, 0.07f));
+        rowStyle = new GUIStyle(GUI.skin.box) { border = new RectOffset(10, 10, 10, 10) };
+        rowStyle.normal.background = row;
+
+        var rowMe = ProceduralArt.RoundedRect(32, 32, 10f, new Color(1f, 0.85f, 0.2f, 0.28f), new Color(1f, 0.85f, 0.2f, 0.22f));
+        rowMeStyle = new GUIStyle(GUI.skin.box) { border = new RectOffset(10, 10, 10, 10) };
+        rowMeStyle.normal.background = rowMe;
+
+        var fld = ProceduralArt.RoundedRect(64, 64, 18f, new Color(1f, 1f, 1f, 1f), new Color(0.86f, 0.89f, 0.95f, 1f));
+        fieldStyle = new GUIStyle(GUI.skin.textField)
+        {
+            fontSize = 32, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter,
+            border = new RectOffset(18, 18, 18, 18), padding = new RectOffset(12, 12, 6, 6)
+        };
+        SetAllBackgrounds(fieldStyle, fld);
+        SetAllTextColors(fieldStyle, new Color(0.08f, 0.10f, 0.22f));
+
+        btnGreen = MakeButton(new Color(0.34f, 0.84f, 0.38f), new Color(0.13f, 0.58f, 0.24f), 34);
+        btnBlue = MakeButton(new Color(0.36f, 0.62f, 1f), new Color(0.15f, 0.34f, 0.75f), 32);
+        btnGray = MakeButton(new Color(0.62f, 0.66f, 0.74f), new Color(0.33f, 0.37f, 0.46f), 30);
+        btnSound = MakeButton(new Color(0.62f, 0.66f, 0.74f), new Color(0.33f, 0.37f, 0.46f), 20);
     }
 
-    void DrawPanel(float W, float H)
+    static void SetAllBackgrounds(GUIStyle st, Texture2D tex)
+    {
+        st.normal.background = tex;
+        st.hover.background = tex;
+        st.active.background = tex;
+        st.focused.background = tex;
+        st.onNormal.background = tex;
+        st.onHover.background = tex;
+        st.onActive.background = tex;
+        st.onFocused.background = tex;
+    }
+
+    static void SetAllTextColors(GUIStyle st, Color c)
+    {
+        st.normal.textColor = c;
+        st.hover.textColor = c;
+        st.active.textColor = c;
+        st.focused.textColor = c;
+        st.onNormal.textColor = c;
+        st.onHover.textColor = c;
+        st.onActive.textColor = c;
+        st.onFocused.textColor = c;
+    }
+
+    GUIStyle MakeButton(Color top, Color bottom, int fontSize)
+    {
+        Color hoverTop = Color.Lerp(top, Color.white, 0.25f);
+        Color hoverBottom = Color.Lerp(bottom, Color.white, 0.25f);
+        Color downTop = Color.Lerp(bottom, Color.black, 0.15f);
+        Color downBottom = Color.Lerp(bottom, Color.black, 0.35f);
+        var n = ProceduralArt.RoundedRect(64, 64, 24f, top, bottom);
+        var h = ProceduralArt.RoundedRect(64, 64, 24f, hoverTop, hoverBottom);
+        var a = ProceduralArt.RoundedRect(64, 64, 24f, downTop, downBottom);
+
+        var st = new GUIStyle(GUI.skin.button)
+        {
+            fontSize = fontSize, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter,
+            border = new RectOffset(24, 24, 24, 24), padding = new RectOffset(10, 10, 6, 6)
+        };
+        st.normal.background = n;
+        st.focused.background = n;
+        st.hover.background = h;
+        st.active.background = a;
+        st.onNormal.background = n;
+        st.onFocused.background = n;
+        st.onHover.background = h;
+        st.onActive.background = a;
+        SetAllTextColors(st, Color.white);
+        return st;
+    }
+
+    // Largura do texto (em unidades da interface) com o tamanho de fonte dado
+    float TextWidth(GUIStyle st, string text, int size)
+    {
+        int old = st.fontSize;
+        st.fontSize = size;
+        fitContent.text = text;
+        float w = st.CalcSize(fitContent).x;
+        st.fontSize = old;
+        return w;
+    }
+
+    // Diminui a fonte quando o texto não cabe (celular em pé, tela estreita)
+    int FitSize(GUIStyle st, string text, int size, float maxWidth)
+    {
+        if (size <= 0 || maxWidth <= 0f) return size;
+        float w = TextWidth(st, text, size);
+        if (w <= maxWidth || w <= 0f) return size;
+        return Mathf.Max(10, Mathf.FloorToInt(size * maxWidth / w));
+    }
+
+    bool Button(Rect r, string label, GUIStyle st)
+    {
+        int orig = st.fontSize;
+        st.fontSize = FitSize(st, label, orig, r.width - 24f);
+        bool clicked = GUI.Button(r, label, st);
+        st.fontSize = orig;
+        if (clicked)
+        {
+            Play(clipClick, 0.6f);
+            return true;
+        }
+        return false;
+    }
+
+    // fx: 0 = só o texto, 1 = com sombra, 2 = com contorno
+    void DrawText(Rect r, string text, int size, Color fill, TextAnchor anchor = TextAnchor.MiddleCenter, int fx = 2)
+    {
+        float maxW = r.width - 8f;
+        if (textMaxW > 0f) maxW = Mathf.Min(maxW, textMaxW);
+        size = FitSize(textStyle, text, size, maxW);
+        textStyle.fontSize = size;
+        textStyle.alignment = anchor;
+        if (fx == 1)
+        {
+            float o = Mathf.Max(1.5f, size * 0.06f);
+            textStyle.normal.textColor = new Color(0f, 0f, 0f, 0.7f * fill.a);
+            GUI.Label(new Rect(r.x + o, r.y + o, r.width, r.height), text, textStyle);
+        }
+        else if (fx == 2)
+        {
+            float o = Mathf.Max(2f, size * 0.05f);
+            textStyle.normal.textColor = new Color(0.02f, 0.04f, 0.10f, 0.9f * fill.a);
+            GUI.Label(new Rect(r.x - o, r.y, r.width, r.height), text, textStyle);
+            GUI.Label(new Rect(r.x + o, r.y, r.width, r.height), text, textStyle);
+            GUI.Label(new Rect(r.x, r.y - o, r.width, r.height), text, textStyle);
+            GUI.Label(new Rect(r.x, r.y + o, r.width, r.height), text, textStyle);
+            GUI.Label(new Rect(r.x - o, r.y - o, r.width, r.height), text, textStyle);
+            GUI.Label(new Rect(r.x + o, r.y - o, r.width, r.height), text, textStyle);
+            GUI.Label(new Rect(r.x - o, r.y + o, r.width, r.height), text, textStyle);
+            GUI.Label(new Rect(r.x + o, r.y + o, r.width, r.height), text, textStyle);
+        }
+        textStyle.normal.textColor = fill;
+        GUI.Label(r, text, textStyle);
+    }
+
+    void DrawDim(float W, float H, float alpha)
     {
         var old = GUI.color;
-        GUI.color = new Color(0f, 0f, 0f, 0.75f);
+        GUI.color = new Color(0f, 0f, 0.05f, alpha);
         GUI.DrawTexture(new Rect(0, 0, W, H), Texture2D.whiteTexture);
         GUI.color = old;
     }
 
+    static readonly Color Gold = new Color(1f, 0.86f, 0.25f);
+    static readonly Color Outline = new Color(0.02f, 0.04f, 0.10f, 0.9f);
+
     void OnGUI()
     {
         float s = Screen.height / 720f;
+        guiScale = s;
         GUI.matrix = Matrix4x4.Scale(new Vector3(s, s, 1f));
         float W = Screen.width / s, H = 720f;
         EnsureStyles();
+        bool narrow = W < 700f;
+        textMaxW = 0f;
 
         switch (state)
         {
             case State.Aiming:
             case State.Shooting:
             case State.Result:
-                GUI.Label(new Rect(24, 10, 500, 60), "Gols: " + score, hud);
-                if (state == State.Result) GUI.Label(new Rect(0, H * 0.38f, W, 120), resultText, big);
+                DrawHud();
+                if (state == State.Result) DrawBanner(W, H, narrow);
                 if (state == State.Aiming && score == 0)
-                    GUI.Label(new Rect(0, H - 70, W, 50), "Toque ou clique no gol para chutar", small);
+                {
+                    float hw = Mathf.Min(560f, W - 24f);
+                    Rect hr = new Rect(W / 2f - hw / 2f, H - 170f, hw, 56f);   // acima da bola
+                    GUI.Box(hr, GUIContent.none, pillStyle);
+                    DrawText(hr, TouchLike() ? "Arraste para mirar e solte para chutar" : "Clique no gol para chutar", narrow ? 21 : 27, Color.white, TextAnchor.MiddleCenter, 0);
+                }
                 break;
 
-            case State.Menu: DrawMenu(W, H); break;
-            case State.GameOver: DrawGameOver(W, H); break;
-            case State.Ranking: DrawRanking(W, H); break;
+            case State.Menu: DrawMenu(W, H, narrow); break;
+            case State.GameOver: DrawGameOver(W, H, narrow); break;
+            case State.Ranking: DrawRanking(W, H, narrow); break;
+        }
+
+        DrawSoundButton(W);
+    }
+
+    void DrawHud()
+    {
+        GUI.Box(new Rect(16f, 12f, 250f, 84f), GUIContent.none, pillStyle);
+        if (ballTex != null) GUI.DrawTexture(new Rect(28f, 26f, 52f, 52f), ballTex);
+        DrawText(new Rect(90f, 16f, 170f, 50f), "Gols: " + score, 38, Color.white, TextAnchor.MiddleLeft, 1);
+        DrawText(new Rect(90f, 58f, 170f, 30f), "Recorde: " + Mathf.Max(best, score), 21, Gold, TextAnchor.MiddleLeft, 1);
+    }
+
+    void DrawBanner(float W, float H, bool narrow)
+    {
+        float t = Time.time - stateStart;
+        float pop = 1f + 0.30f * Mathf.Exp(-t * 6f) * Mathf.Cos(t * 16f);
+        pop *= Mathf.Clamp01(t / 0.10f);
+        pop = Mathf.Max(0.05f, pop);
+        Color fill = resultKind == 0 ? Gold
+                   : (resultKind == 1 ? new Color(0.65f, 0.88f, 1f)
+                   : (resultKind == 3 ? new Color(1f, 0.82f, 0.40f) : new Color(1f, 0.55f, 0.30f)));
+
+        Matrix4x4 old = GUI.matrix;
+        float cy = H * 0.34f;
+        GUIUtility.ScaleAroundPivot(new Vector2(pop, pop), new Vector2(W / 2f, cy));
+        DrawBigText(new Rect(0f, cy - 70f, W, 140f), resultText, narrow ? 46 : 64, narrow ? 80f / 46f : 116f / 64f,
+                    fill, Outline, (W - 24f) / 1.25f);   // folga para o "pulo" do texto
+        GUI.matrix = old;
+    }
+
+    // Texto grande com contorno. No IMGUI, textos muito grandes ignoram a cor do estilo e saem brancos,
+    // então a cor é aplicada por GUI.contentColor (que funciona em qualquer tamanho) sobre uma fonte branca.
+    void DrawBigText(Rect r, string text, int size, float scale, Color fill, Color outline, float maxW = 0f)
+    {
+        // se o texto ampliado não cabe na tela, reduz a escala até caber
+        if (maxW <= 0f) maxW = textMaxW > 0f ? textMaxW : r.width - 24f;
+        float wide = TextWidth(textStyle, text, size) * scale;
+        if (wide > maxW && wide > 0f) scale *= maxW / wide;
+
+        Matrix4x4 old = GUI.matrix;
+        Color oldContent = GUI.contentColor;
+        GUIUtility.ScaleAroundPivot(new Vector2(scale, scale), r.center);
+        textStyle.fontSize = size;
+        textStyle.alignment = TextAnchor.MiddleCenter;
+        textStyle.normal.textColor = Color.white;
+        float o = Mathf.Max(2.5f, size * 0.07f);
+        GUI.contentColor = outline;
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            for (int dy = -1; dy <= 1; dy++)
+            {
+                if (dx == 0 && dy == 0) continue;
+                GUI.Label(new Rect(r.x + dx * o, r.y + dy * o, r.width, r.height), text, textStyle);
+            }
+        }
+        GUI.contentColor = fill;
+        GUI.Label(r, text, textStyle);
+        GUI.contentColor = oldContent;
+        GUI.matrix = old;
+    }
+
+    void DrawSoundButton(float W)
+    {
+        soundRect = new Rect(W - 128f, 14f, 112f, 50f);
+        if (Button(soundRect, muted ? "SOM: OFF" : "SOM: ON", btnSound))
+        {
+            muted = !muted;
+            PlayerPrefs.SetInt("muted", muted ? 1 : 0);
+            AudioListener.volume = muted ? 0f : 1f;
         }
     }
 
-    void DrawMenu(float W, float H)
+    void DrawMenu(float W, float H, bool narrow)
     {
-        DrawPanel(W, H);
-        GUI.Label(new Rect(0, 50, W, 110), "PÊNALTIS", title);
-        GUI.Label(new Rect(0, 190, W, 40), "Seu nome:", small);
-        playerName = GUI.TextField(new Rect(W / 2 - 190, 235, 380, 60), playerName ?? "", 12, field);
-        if (GUI.Button(new Rect(W / 2 - 190, 325, 380, 80), "JOGAR", button)) StartGame();
-        if (GUI.Button(new Rect(W / 2 - 190, 425, 380, 64), "RANKING", button))
+        DrawDim(W, H, 0.45f);
+        float cw = Mathf.Min(540f, W - 24f);
+        float cx = W / 2f - cw / 2f;
+        textMaxW = cw - 24f;
+        GUI.Box(new Rect(cx, 72f, cw, 620f), GUIContent.none, cardStyle);
+
+        DrawBigText(new Rect(0f, 88f, W, 96f), "PÊNALTIS", 42, (narrow ? 62f : 84f) / 42f, Gold, Outline);
+        DrawText(new Rect(0f, 190f, W, 34f), "Faça a maior sequência de gols!", narrow ? 20 : 24, Color.white, TextAnchor.MiddleCenter, 1);
+        DrawText(new Rect(0f, 244f, W, 32f), "Seu nome:", 24, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
+
+        float bw = Mathf.Min(380f, cw - 60f);
+        playerName = GUI.TextField(new Rect(W / 2f - bw / 2f, 282f, bw, 58f), playerName ?? "", 12, fieldStyle);
+        if (Button(new Rect(W / 2f - bw / 2f, 372f, bw, 80f), "JOGAR", btnGreen)) StartGame();
+        if (Button(new Rect(W / 2f - bw / 2f, 468f, bw, 66f), "RANKING", btnBlue))
         {
             rankingReturn = State.Menu;
             LoadRanking();
             SetState(State.Ranking);
         }
-        GUI.Label(new Rect(0, H - 60, W, 40), "Faça a maior sequência de gols!", small);
+
+        int fs = narrow ? 18 : 22;
+        DrawText(new Rect(0f, 566f, W, 30f), TouchLike() ? "Arraste para mirar e solte para chutar." : "Clique no gol para chutar.", fs, Color.white, TextAnchor.MiddleCenter, 1);
+        DrawText(new Rect(0f, 600f, W, 30f), "O goleiro fica mais esperto a cada gol!", fs, new Color(1f, 0.78f, 0.45f), TextAnchor.MiddleCenter, 1);
+        if (best > 0)
+            DrawText(new Rect(0f, 640f, W, 30f), "Seu recorde: " + best, fs + 2, Gold, TextAnchor.MiddleCenter, 1);
     }
 
-    void DrawGameOver(float W, float H)
+    void DrawGameOver(float W, float H, bool narrow)
     {
-        DrawPanel(W, H);
-        GUI.Label(new Rect(0, 60, W, 100), "FIM DE JOGO", title);
-        GUI.Label(new Rect(0, 170, W, 60), "Sequência: " + score + (score == 1 ? " gol" : " gols"), small);
-        GUI.Label(new Rect(0, 230, W, 50), submitStatus, small);
-        if (GUI.Button(new Rect(W / 2 - 190, 320, 380, 80), "JOGAR DE NOVO", button)) StartGame();
-        if (GUI.Button(new Rect(W / 2 - 190, 420, 380, 64), "RANKING", button))
+        DrawDim(W, H, 0.45f);
+        float cw = Mathf.Min(540f, W - 24f);
+        float cx = W / 2f - cw / 2f;
+        textMaxW = cw - 24f;
+        GUI.Box(new Rect(cx, 72f, cw, 620f), GUIContent.none, cardStyle);
+
+        DrawBigText(new Rect(0f, 88f, W, 86f), "FIM DE JOGO", 42, (narrow ? 48f : 70f) / 42f, new Color(1f, 0.45f, 0.35f), Outline);
+        DrawText(new Rect(0f, 186f, W, 30f), "Sua sequência", 24, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
+        DrawBigText(new Rect(0f, 212f, W, 110f), score.ToString(), 56, 100f / 56f, Gold, Outline);
+        DrawText(new Rect(0f, 318f, W, 32f), score == 1 ? "gol" : "gols", 26, Color.white, TextAnchor.MiddleCenter, 1);
+        if (isRecord)
+        {
+            float pulse = 0.75f + 0.25f * Mathf.Sin(Time.time * 6f);
+            DrawText(new Rect(0f, 354f, W, 40f), "NOVO RECORDE!", 30, new Color(1f, 0.9f * pulse + 0.1f, 0.25f * pulse), TextAnchor.MiddleCenter, 2);
+        }
+        DrawText(new Rect(0f, 398f, W, 34f), submitStatus, narrow ? 19 : 22, Color.white, TextAnchor.MiddleCenter, 1);
+
+        float bw = Mathf.Min(380f, cw - 60f);
+        if (Button(new Rect(W / 2f - bw / 2f, 444f, bw, 76f), "JOGAR DE NOVO", btnGreen)) StartGame();
+        if (Button(new Rect(W / 2f - bw / 2f, 530f, bw, 60f), "RANKING", btnBlue))
         {
             rankingReturn = State.GameOver;
             LoadRanking();
             SetState(State.Ranking);
         }
-        if (GUI.Button(new Rect(W / 2 - 190, 500, 380, 64), "MENU", button)) SetState(State.Menu);
+        if (Button(new Rect(W / 2f - bw / 2f, 600f, bw, 56f), "MENU", btnGray)) SetState(State.Menu);
     }
 
-    void DrawRanking(float W, float H)
+    void DrawRanking(float W, float H, bool narrow)
     {
-        DrawPanel(W, H);
-        GUI.Label(new Rect(0, 20, W, 80), "RANKING GLOBAL", MakeSized(title, 56));
-        float y = 110f;
-        if (rankingLoading) GUI.Label(new Rect(0, y, W, 50), "Carregando...", small);
-        else if (ranking.Count == 0) GUI.Label(new Rect(0, y, W, 50), "Ainda não há pontuações.", small);
+        DrawDim(W, H, 0.5f);
+        float cw = Mathf.Min(660f, W - 16f);
+        float cx = W / 2f - cw / 2f;
+        textMaxW = cw - 24f;
+        GUI.Box(new Rect(cx, 70f, cw, 640f), GUIContent.none, cardStyle);
+
+        DrawBigText(new Rect(0f, 78f, W, 64f), "RANKING GLOBAL", 36, (narrow ? 40f : 52f) / 36f, Gold, Outline);
+
+        float y = 150f;
+        if (rankingLoading) DrawText(new Rect(0f, y, W, 50f), "Carregando...", 26, Color.white, TextAnchor.MiddleCenter, 1);
+        else if (ranking.Count == 0) DrawText(new Rect(0f, y, W, 50f), "Ainda não há pontuações.", 26, Color.white, TextAnchor.MiddleCenter, 1);
         else
         {
+            int fs = narrow ? 22 : 26;
             for (int i = 0; i < ranking.Count; i++)
             {
                 var e = ranking[i];
                 bool me = e.name == playerName;
-                rowStyle.normal.textColor = me ? new Color(1f, 0.9f, 0.2f) : Color.white;
-                float x = W / 2 - 260;
-                GUI.Label(new Rect(x, y, 80, 40), e.rank + "º", rowStyle);
-                GUI.Label(new Rect(x + 90, y, 300, 40), e.name, rowStyle);
-                GUI.Label(new Rect(x + 400, y, 120, 40), e.score.ToString(), rowStyle);
-                y += 42f;
+                Rect rr = new Rect(cx + 10f, y, cw - 20f, 40f);
+                GUI.Box(rr, GUIContent.none, me ? rowMeStyle : rowStyle);
+
+                Color rankColor = Color.white;
+                if (e.rank == 1) rankColor = new Color(1f, 0.84f, 0.2f);
+                else if (e.rank == 2) rankColor = new Color(0.85f, 0.88f, 0.95f);
+                else if (e.rank == 3) rankColor = new Color(0.93f, 0.60f, 0.35f);
+
+                float x0 = rr.x + 12f;
+                float rankW = narrow ? 52f : 70f, scoreW = narrow ? 64f : 110f;
+                DrawText(new Rect(x0, y, rankW, 40f), e.rank + "º", fs, rankColor, TextAnchor.MiddleLeft, 1);
+                DrawText(new Rect(x0 + rankW + 4f, y, rr.width - 24f - rankW - 4f - scoreW, 40f), e.name, fs, me ? Gold : Color.white, TextAnchor.MiddleLeft, 1);
+                DrawText(new Rect(rr.xMax - 12f - scoreW, y, scoreW, 40f), e.score.ToString(), fs + 2, me ? Gold : Color.white, TextAnchor.MiddleRight, 1);
+                y += 44f;
             }
         }
-        if (GUI.Button(new Rect(W / 2 - 150, H - 80, 300, 60), "VOLTAR", button)) SetState(rankingReturn);
-    }
 
-    GUIStyle sizedCache;
-    int sizedFor;
-    GUIStyle MakeSized(GUIStyle baseStyle, int size)
-    {
-        if (sizedCache == null || sizedFor != size)
-        {
-            sizedCache = new GUIStyle(baseStyle) { fontSize = size };
-            sizedFor = size;
-        }
-        return sizedCache;
+        float bw = Mathf.Min(300f, cw - 40f);
+        if (Button(new Rect(W / 2f - bw / 2f, 636f, bw, 60f), "VOLTAR", btnGray)) SetState(rankingReturn);
     }
 }
