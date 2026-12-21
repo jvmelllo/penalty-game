@@ -12,7 +12,7 @@ using UnityEngine.InputSystem;
 // arrasta para mirar e solta para chutar. A chance de defender continua a mesma de antes.
 public class PenaltyGame : MonoBehaviour
 {
-    enum State { Menu, Aiming, Shooting, Result, GameOver, Ranking }
+    enum State { Menu, Aiming, Shooting, Result, GameOver, Ranking, Tutorial }
 
     // ---------- Ajustes de gameplay (mexa à vontade) ----------
     [Header("Gameplay")]
@@ -23,6 +23,9 @@ public class PenaltyGame : MonoBehaviour
     [SerializeField] float baseReach = 1.3f;         // alcance do goleiro
     [SerializeField] float reachPerGoal = 0.04f;
     [SerializeField] float maxReach = 1.8f;
+    [SerializeField] float keeperSwayAmp = 0.9f;     // quanto o goleiro anda para cada lado antes do chute
+    [SerializeField] float keeperSwaySpeed = 1.6f;   // velocidade desse vaivém
+    [SerializeField, Range(0f, 0.8f)] float sideBias = 0.3f; // lado em que o goleiro está defende mais; lado oposto, menos
 
     // ---------- Geometria do campo (unidades do mundo) ----------
     static readonly Vector2 GoalCenter = new Vector2(0f, 2.6f);
@@ -35,6 +38,10 @@ public class PenaltyGame : MonoBehaviour
     const float CamY = 1.4f;                         // a câmera olha um pouco para cima, para mostrar a torcida
     const float BoardBase = 4.28f;                   // base das placas de publicidade (logo acima do travessão)
     const float BoardH = 0.7f;
+
+    // ---------- Ranking online ----------
+    const int MinScoreForRanking = 3;                // até 2 gols não vai para o ranking
+    const int TicketAtScore = 2;                     // o bilhete da partida é pedido ao fazer este gol (precisa bater com FREE_POINTS do servidor)
 
     // ---------- Traves, quique e goleiro (v3 fase 1) ----------
     const float PostW = 0.18f;                       // espessura das traves (igual ao desenho do gol)
@@ -78,6 +85,7 @@ public class PenaltyGame : MonoBehaviour
     float stateStart;
     float shotT;
     Vector2 shotTarget, keeperTarget, keeperFrom, ballVel;
+    float idleT, idleSign = 1f, idleSpeedMul = 1f;   // vaivém do goleiro: recomeça do centro a cada cobrança
     bool shotOnTarget, shotSaved;
     enum ShotKind { Goal, Bounce, Post, Out }        // gol direto, quique na grama, trave/travessão, fora
     ShotKind shotKind;
@@ -136,7 +144,15 @@ public class PenaltyGame : MonoBehaviour
     GUIStyle textStyle, cardStyle, pillStyle, rowStyle, rowMeStyle, fieldStyle;
     float textMaxW;                               // largura máxima do texto na tela atual (0 = usa a do retângulo)
     readonly GUIContent fitContent = new GUIContent();
-    GUIStyle btnGreen, btnBlue, btnGray, btnSound;
+    GUIStyle btnGreen, btnBlue, btnGray, btnSound, btnOrange, glowStyle, wrapStyle;
+    Texture2D circleTex, ringTex;
+
+    // ---------- pausa e tutorial ----------
+    bool paused;
+    float unpausedAt = -10f;   // ignora o clique que acabou de fechar a pausa
+    Rect pauseRect;
+    int tutPage;
+    bool tutSeen;
 
     // =========================================================
     void Start()
@@ -162,6 +178,7 @@ public class PenaltyGame : MonoBehaviour
 
         playerName = PlayerPrefs.GetString("playerName", "");
         best = PlayerPrefs.GetInt("bestScore", 0);
+        tutSeen = PlayerPrefs.GetInt("tutSeen", 0) == 1;
         ResetRound();
         SetState(State.Menu);
     }
@@ -420,6 +437,7 @@ public class PenaltyGame : MonoBehaviour
         sfx = gameObject.AddComponent<AudioSource>();
         sfx.playOnAwake = false;
         sfx.spatialBlend = 0f;
+        sfx.ignoreListenerPause = true;   // o clique dos botões toca mesmo com o jogo pausado
 
         ambience = gameObject.AddComponent<AudioSource>();
         ambience.playOnAwake = false;
@@ -463,6 +481,9 @@ public class PenaltyGame : MonoBehaviour
         keeperRoot.position = KeeperStart;
         keeperRoot.rotation = Quaternion.identity;
         ResetKeeperLimbs();
+        idleT = 0f;                                        // sai do centro, sem teleporte
+        idleSign = Random.value < 0.5f ? -1f : 1f;         // começa para um lado sorteado
+        idleSpeedMul = Random.Range(0.85f, 1.15f);         // ritmo varia um pouco, para não decorar
         shotT = 0f;
         ballVel = Vector2.zero;
         ballGravity = 0f;
@@ -477,6 +498,7 @@ public class PenaltyGame : MonoBehaviour
         score = 0;
         isRecord = false;
         submitStatus = "";
+        SetPaused(false);
         ResetRound();
         Play(clipWhistle, 0.5f);
         SetState(State.Aiming);
@@ -493,6 +515,11 @@ public class PenaltyGame : MonoBehaviour
         SetState(State.GameOver);
         ResetRound();
         Play(clipWhistle, 0.5f);
+        if (score < MinScoreForRanking)                      // poucos gols: não vai para o ranking (poupa o servidor)
+        {
+            submitStatus = "Faça " + MinScoreForRanking + " gols ou mais para entrar no ranking.";
+            return;
+        }
         submitStatus = "Enviando pontuação...";
         if (DreamloLeaderboard.Instance == null)
         {
@@ -639,8 +666,12 @@ public class PenaltyGame : MonoBehaviour
         if (shotKind == ShotKind.Bounce) entry = new Vector2(target.x, GoalLineY + BounceEntryHeight);
         shotTarget = entry;
 
-        // decisão do goleiro (mesma regra de antes)
-        if (Random.value < GuessChance())
+        // decisão do goleiro: mesma curva de dificuldade, mas o lado onde ele está no momento do chute pesa.
+        // side: -1 goleiro todo à esquerda, +1 todo à direita. align > 0 = bola do mesmo lado do goleiro.
+        float side = Mathf.Clamp((keeperRoot.position.x - KeeperStart.x) / Mathf.Max(0.01f, keeperSwayAmp), -1f, 1f);
+        float align = Mathf.Clamp(entry.x / 2f, -1f, 1f) * side;
+        float guess = Mathf.Clamp(GuessChance() * (1f + sideBias * align), 0f, 0.95f);
+        if (Random.value < guess)
         {
             keeperTarget = entry + new Vector2(Random.Range(-0.9f, 0.9f), Random.Range(-0.5f, 0.5f));
         }
@@ -748,6 +779,8 @@ public class PenaltyGame : MonoBehaviour
         else
         {
             score++;
+            if (score == TicketAtScore && DreamloLeaderboard.Instance != null)
+                DreamloLeaderboard.Instance.BeginRun();     // só quem chega ao 2º gol pede o bilhete ao servidor
             resultText = "GOOOL!";
             resultKind = 0;
             Play(clipGoal, 0.7f);
@@ -910,6 +943,8 @@ public class PenaltyGame : MonoBehaviour
     // ---------- Atualização por quadro ----------
     void Update()
     {
+        HandleKeys();
+        if (paused) return;                                  // pausado: nada se mexe (Time.timeScale também fica em 0)
         float dt = Time.deltaTime;
         shake = Mathf.MoveTowards(shake, 0f, dt * 0.5f);
         netPulse = Mathf.MoveTowards(netPulse, 0f, dt * 1.6f);
@@ -1038,10 +1073,11 @@ public class PenaltyGame : MonoBehaviour
     void AnimateKeeperIdle()
     {
         float t = Time.time;
-        float sway = Mathf.Sin(t * 2.2f) * 0.45f;
+        idleT += Time.deltaTime;
+        float sway = idleSign * Mathf.Sin(idleT * keeperSwaySpeed * idleSpeedMul) * keeperSwayAmp;
         float hop = Mathf.Abs(Mathf.Sin(t * 4.4f)) * 0.05f;
         keeperRoot.position = new Vector3(KeeperStart.x + sway, KeeperStart.y + hop, 0f);
-        keeperRoot.rotation = Quaternion.Euler(0f, 0f, -sway * 4f);
+        keeperRoot.rotation = Quaternion.Euler(0f, 0f, -sway * 2f);
         float w = Mathf.Sin(t * 4.4f) * 6f;
         SetArms(-55f + w, 55f - w);
     }
@@ -1061,13 +1097,15 @@ public class PenaltyGame : MonoBehaviour
     bool OverSoundButton(Vector2 screenPos)
     {
         Vector2 gp = new Vector2(screenPos.x / guiScale, (Screen.height - screenPos.y) / guiScale);
-        return soundRect.Contains(gp);
+        return soundRect.Contains(gp) || pauseRect.Contains(gp);
     }
 
     void HandleAimInput()
     {
         Pointer ptr = Pointer.current;
         if (ptr == null) return;
+        // o mesmo clique que aperta CONTINUAR não pode virar chute
+        if (Time.unscaledTime - unpausedAt < 0.25f) return;
         bool ready = Time.time - stateStart > 0.15f;
         Vector2 sp = ptr.position.ReadValue();
 
@@ -1257,6 +1295,17 @@ public class PenaltyGame : MonoBehaviour
         btnBlue = MakeButton(new Color(0.36f, 0.62f, 1f), new Color(0.15f, 0.34f, 0.75f), 32);
         btnGray = MakeButton(new Color(0.62f, 0.66f, 0.74f), new Color(0.33f, 0.37f, 0.46f), 30);
         btnSound = MakeButton(new Color(0.62f, 0.66f, 0.74f), new Color(0.33f, 0.37f, 0.46f), 20);
+        btnOrange = MakeButton(new Color(1f, 0.74f, 0.26f), new Color(0.86f, 0.46f, 0.08f), 30);
+
+        var glow = ProceduralArt.RoundedRect(64, 64, 24f, Color.white, Color.white);
+        glowStyle = new GUIStyle(GUI.skin.box) { border = new RectOffset(24, 24, 24, 24) };
+        glowStyle.normal.background = glow;
+
+        wrapStyle = new GUIStyle(GUI.skin.label) { fontStyle = FontStyle.Bold, wordWrap = true, alignment = TextAnchor.UpperCenter, clipping = TextClipping.Overflow };
+        wrapStyle.normal.textColor = Color.white;
+
+        circleTex = ProceduralArt.Circle(64);
+        ringTex = ProceduralArt.Ring(64, 5f);
     }
 
     static void SetAllBackgrounds(GUIStyle st, Texture2D tex)
@@ -1415,8 +1464,10 @@ public class PenaltyGame : MonoBehaviour
             case State.Menu: DrawMenu(W, H, narrow); break;
             case State.GameOver: DrawGameOver(W, H, narrow); break;
             case State.Ranking: DrawRanking(W, H, narrow); break;
+            case State.Tutorial: DrawTutorial(W, H, narrow); break;
         }
 
+        DrawPauseUi(W, H, narrow);
         DrawSoundButton(W);
     }
 
@@ -1477,6 +1528,271 @@ public class PenaltyGame : MonoBehaviour
         GUI.matrix = old;
     }
 
+    // =========================================================
+    // Pausa
+    // =========================================================
+    bool IsPlaying()
+    {
+        return state == State.Aiming || state == State.Shooting || state == State.Result;
+    }
+
+    void SetPaused(bool p)
+    {
+        if (p && !IsPlaying()) return;
+        if (paused == p) return;
+        paused = p;
+        if (!p) unpausedAt = Time.unscaledTime;
+        Time.timeScale = p ? 0f : 1f;
+        AudioListener.pause = p;
+        aimTouching = false;
+        if (p) HideReticle();
+    }
+
+    void ExitToMenu()
+    {
+        SetPaused(false);
+        ResetRound();
+        SetState(State.Menu);
+    }
+
+    void HandleKeys()
+    {
+        Keyboard kb = Keyboard.current;
+        if (kb == null) return;
+        bool esc = kb.escapeKey.wasPressedThisFrame;
+        if (state == State.Tutorial)
+        {
+            if (esc) SetState(State.Menu);
+            return;
+        }
+        if (!IsPlaying()) return;
+        if (esc || kb.pKey.wasPressedThisFrame) SetPaused(!paused);
+    }
+
+    // no celular, sair do navegador/app ou trocar de aba pausa sozinho
+    void OnApplicationPause(bool pauseStatus)
+    {
+        if (pauseStatus && Application.isMobilePlatform) SetPaused(true);
+    }
+
+    void OnApplicationFocus(bool hasFocus)
+    {
+        if (!hasFocus && Application.isMobilePlatform) SetPaused(true);
+    }
+
+    void OnDestroy()
+    {
+        Time.timeScale = 1f;
+        AudioListener.pause = false;
+    }
+
+    void DrawPauseUi(float W, float H, bool narrow)
+    {
+        pauseRect = Rect.zero;
+        if (paused)
+        {
+            DrawPause(W, H, narrow);
+            return;
+        }
+        if (IsPlaying())
+        {
+            pauseRect = new Rect(W - 128f, 70f, 112f, 50f);
+            if (Button(pauseRect, "PAUSAR", btnSound)) SetPaused(true);
+        }
+    }
+
+    void DrawPause(float W, float H, bool narrow)
+    {
+        DrawDim(W, H, 0.6f);
+        float cw = Mathf.Min(480f, W - 24f);
+        float cx = W / 2f - cw / 2f;
+        textMaxW = cw - 24f;
+        GUI.Box(new Rect(cx, 170f, cw, 400f), GUIContent.none, cardStyle);
+        DrawBigText(new Rect(0f, 186f, W, 90f), "PAUSADO", 42, (narrow ? 56f : 76f) / 42f, Gold, Outline);
+
+        float bw = Mathf.Min(360f, cw - 60f);
+        if (Button(new Rect(W / 2f - bw / 2f, 300f, bw, 84f), "CONTINUAR", btnGreen)) SetPaused(false);
+        if (Button(new Rect(W / 2f - bw / 2f, 404f, bw, 64f), "SAIR PARA O MENU", btnGray)) ExitToMenu();
+        DrawText(new Rect(0f, 490f, W, 30f), "Sair não envia a pontuação desta partida.", narrow ? 17 : 20, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
+        if (!TouchLike())
+            DrawText(new Rect(0f, 522f, W, 28f), "Dica: a tecla P ou Esc pausa e continua.", narrow ? 17 : 20, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
+    }
+
+    // =========================================================
+    // Tutorial (3 telas, abertas pela caixa "COMO JOGAR" do menu)
+    // =========================================================
+    void FillRect(Rect r, Color c)
+    {
+        Color o = GUI.color;
+        GUI.color = c;
+        GUI.DrawTexture(r, Texture2D.whiteTexture);
+        GUI.color = o;
+    }
+
+    void FillDisc(Vector2 c, float d, Color col)
+    {
+        Color o = GUI.color;
+        GUI.color = col;
+        GUI.DrawTexture(new Rect(c.x - d / 2f, c.y - d / 2f, d, d), circleTex);
+        GUI.color = o;
+    }
+
+    void DrawRingAt(Vector2 c, float d, Color col)
+    {
+        Color o = GUI.color;
+        GUI.color = col;
+        GUI.DrawTexture(new Rect(c.x - d / 2f, c.y - d / 2f, d, d), ringTex);
+        GUI.color = o;
+    }
+
+    void DrawBallIcon(Vector2 c, float d)
+    {
+        if (ballTex != null) GUI.DrawTexture(new Rect(c.x - d / 2f, c.y - d / 2f, d, d), ballTex);
+        else FillDisc(c, d, Color.white);
+    }
+
+    void DrawDots(Vector2 a, Vector2 b, int n, Color col)
+    {
+        for (int i = 1; i <= n; i++) FillDisc(Vector2.Lerp(a, b, i / (n + 1f)), 6f, col);
+    }
+
+    void DrawKeeperIcon(Vector2 feet, float s)
+    {
+        Color jersey = new Color(0.98f, 0.80f, 0.12f);
+        Color shorts = new Color(0.10f, 0.13f, 0.30f);
+        FillRect(new Rect(feet.x - 9f * s, feet.y - 18f * s, 7f * s, 18f * s), shorts);
+        FillRect(new Rect(feet.x + 2f * s, feet.y - 18f * s, 7f * s, 18f * s), shorts);
+        FillRect(new Rect(feet.x - 12f * s, feet.y - 44f * s, 24f * s, 28f * s), jersey);
+        FillRect(new Rect(feet.x - 24f * s, feet.y - 42f * s, 12f * s, 7f * s), jersey);
+        FillRect(new Rect(feet.x + 12f * s, feet.y - 42f * s, 12f * s, 7f * s), jersey);
+        FillDisc(new Vector2(feet.x, feet.y - 53f * s), 16f * s, new Color(0.96f, 0.78f, 0.62f));
+    }
+
+    void DrawWrapped(Rect r, string text, int size, Color fill)
+    {
+        wrapStyle.fontSize = size;
+        Color oc = GUI.contentColor;
+        GUI.contentColor = new Color(0f, 0f, 0.05f, 0.85f);
+        GUI.Label(new Rect(r.x + 2f, r.y + 2f, r.width, r.height), text, wrapStyle);
+        GUI.contentColor = fill;
+        GUI.Label(r, text, wrapStyle);
+        GUI.contentColor = oc;
+    }
+
+    // mini campo ilustrado: page 0 = mira, 1 = grama e trave, 2 = lado do goleiro
+    void DrawMiniScene(Rect r, int page)
+    {
+        Color ok = new Color(0.45f, 1f, 0.5f);
+        Color bad = new Color(1f, 0.50f, 0.38f);
+
+        FillRect(new Rect(r.x - 3f, r.y - 3f, r.width + 6f, r.height + 6f), new Color(0.02f, 0.04f, 0.10f, 0.9f));
+        FillRect(r, new Color(0.10f, 0.40f, 0.18f));
+        for (int i = 0; i < 6; i += 2)
+            FillRect(new Rect(r.x, r.y + r.height * i / 6f, r.width, r.height / 6f), new Color(0.12f, 0.45f, 0.20f));
+
+        Rect g = new Rect(r.x + r.width * 0.16f, r.y + r.height * 0.22f, r.width * 0.68f, r.height * 0.40f);
+        FillRect(g, new Color(1f, 1f, 1f, 0.10f));
+        float t = 5f;
+        FillRect(new Rect(g.x - t, g.y - t, g.width + 2f * t, t), Color.white);
+        FillRect(new Rect(g.x - t, g.y - t, t, g.height + t), Color.white);
+        FillRect(new Rect(g.xMax, g.y - t, t, g.height + t), Color.white);
+        FillRect(new Rect(r.x + 8f, g.yMax, r.width - 16f, 3f), new Color(1f, 1f, 1f, 0.85f));
+
+        float bs = r.height * 0.14f;
+        Vector2 ballPos = new Vector2(r.center.x, r.yMax - r.height * 0.13f);
+
+        if (page == 0)
+        {
+            Vector2 aim = new Vector2(g.x + g.width * 0.74f, g.y + g.height * 0.34f);
+            Color gold = new Color(1f, 0.86f, 0.25f);
+            DrawDots(ballPos + new Vector2(0f, -bs * 0.6f), aim + new Vector2(0f, bs * 0.5f), 5, new Color(1f, 1f, 1f, 0.55f));
+            DrawBallIcon(ballPos, bs);
+            DrawRingAt(aim, 42f, gold);
+            FillDisc(aim, 9f, gold);
+            if (TouchLike())
+            {
+                Vector2 fin = aim + new Vector2(10f, 70f);
+                FillDisc(fin, 56f, new Color(1f, 1f, 1f, 0.30f));
+                FillDisc(fin, 26f, new Color(1f, 1f, 1f, 0.55f));
+            }
+            DrawText(new Rect(aim.x - 80f, aim.y - 58f, 160f, 26f), TouchLike() ? "MIRA" : "CLIQUE AQUI", 20, gold, TextAnchor.MiddleCenter, 1);
+        }
+        else if (page == 1)
+        {
+            DrawBallIcon(ballPos, bs);
+            Vector2 pIn = new Vector2(g.x + g.width * 0.26f, g.y + g.height * 0.40f);
+            DrawBallIcon(pIn, bs);
+            DrawText(new Rect(pIn.x - 60f, pIn.y + bs * 0.55f, 120f, 24f), "GOL", 20, ok, TextAnchor.MiddleCenter, 1);
+
+            Vector2 pGr = new Vector2(g.center.x + g.width * 0.14f, g.yMax + r.height * 0.15f);
+            DrawDots(pGr + new Vector2(0f, -bs * 0.6f), new Vector2(pGr.x, g.yMax - bs * 0.2f), 2, new Color(1f, 1f, 1f, 0.6f));
+            DrawBallIcon(pGr, bs);
+            DrawText(new Rect(pGr.x + bs * 0.7f, pGr.y - 13f, 120f, 26f), "GRAMA", 20, ok, TextAnchor.MiddleLeft, 1);
+
+            Vector2 pPost = new Vector2(g.xMax + t * 0.5f, g.y + g.height * 0.30f);
+            DrawBallIcon(pPost, bs);
+            DrawText(new Rect(pPost.x + bs * 0.6f, pPost.y - 13f, Mathf.Max(40f, r.xMax - pPost.x - bs * 0.6f - 2f), 26f), "TRAVE", 17, bad, TextAnchor.MiddleLeft, 1);
+
+            Vector2 pOut = new Vector2(g.x + g.width * 0.55f, g.y - r.height * 0.12f);
+            DrawBallIcon(pOut, bs);
+            DrawText(new Rect(pOut.x + bs * 0.7f, pOut.y - 13f, 100f, 26f), "FORA", 20, bad, TextAnchor.MiddleLeft, 1);
+        }
+        else
+        {
+            DrawBallIcon(ballPos, bs);
+            float midX = g.x + g.width * 0.5f;
+            FillRect(new Rect(g.x, g.y, midX - g.x, g.height), new Color(1f, 0.25f, 0.2f, 0.28f));
+            FillRect(new Rect(midX, g.y, g.xMax - midX, g.height), new Color(0.3f, 1f, 0.4f, 0.25f));
+            float s = r.height / 170f;
+            Vector2 kf = new Vector2(g.x + g.width * 0.26f, g.yMax);
+            DrawKeeperIcon(kf, s);
+            DrawText(new Rect(kf.x - 62f * s, kf.y - 56f * s, 26f, 30f), "<", 28, Color.white, TextAnchor.MiddleCenter, 1);
+            DrawText(new Rect(kf.x + 36f * s, kf.y - 56f * s, 26f, 30f), ">", 28, Color.white, TextAnchor.MiddleCenter, 1);
+            DrawText(new Rect(g.x, g.yMax + 5f, midX - g.x, 24f), "MAIS DIFÍCIL", 17, bad, TextAnchor.MiddleCenter, 1);
+            DrawText(new Rect(midX, g.yMax + 5f, g.xMax - midX, 24f), "MAIS LIVRE", 17, ok, TextAnchor.MiddleCenter, 1);
+        }
+    }
+
+    void DrawTutorial(float W, float H, bool narrow)
+    {
+        DrawDim(W, H, 0.62f);
+        float cw = Mathf.Min(600f, W - 20f);
+        float cx = W / 2f - cw / 2f;
+        textMaxW = cw - 24f;
+        GUI.Box(new Rect(cx, 40f, cw, 660f), GUIContent.none, cardStyle);
+
+        string[] titles = { "1. MIRE E CHUTE", "2. GRAMA E TRAVE", "3. LEIA O GOLEIRO" };
+        DrawBigText(new Rect(0f, 52f, W, 70f), titles[tutPage], 34, (narrow ? 36f : 46f) / 34f, Gold, Outline);
+
+        float ax = cx + 22f, aw = cw - 44f;
+        float ah = narrow ? 190f : 230f;
+        float ay = 134f;
+        DrawMiniScene(new Rect(ax, ay, aw, ah), tutPage);
+
+        string body;
+        if (tutPage == 0)
+            body = TouchLike()
+                ? "Toque na tela e arraste: a mira aparece acima do dedo. Solte para chutar (soltar lá embaixo cancela). Os cantos são os pontos mais difíceis para o goleiro."
+                : "Mova o mouse para ver a mira e clique no ponto do gol onde quer chutar. Os cantos são os pontos mais difíceis para o goleiro.";
+        else if (tutPage == 1)
+            body = "Chute na grama, na frente do gol: a bola quica e entra rasteira, igual a um chute baixo. Bateu na trave ou foi para fora? Errou, e a sequência acaba.";
+        else
+            body = "O goleiro anda de um lado para o outro. O lado onde ele está é mais perigoso para chutar; o lado oposto fica mais livre. A cada gol ele fica mais esperto.";
+        DrawWrapped(new Rect(cx + 26f, ay + ah + 16f, cw - 52f, 200f), body, narrow ? 19 : 23, Color.white);
+
+        // bolinhas de página
+        for (int i = 0; i < 3; i++)
+            FillDisc(new Vector2(W / 2f + (i - 1) * 26f, 592f), i == tutPage ? 14f : 10f, i == tutPage ? Gold : new Color(1f, 1f, 1f, 0.35f));
+
+        float bw2 = (cw - 60f) / 2f;
+        Rect left = new Rect(cx + 20f, 614f, bw2, 66f);
+        Rect right = new Rect(cx + cw - 20f - bw2, 614f, bw2, 66f);
+        if (tutPage > 0) { if (Button(left, "VOLTAR", btnGray)) tutPage--; }
+        else { if (Button(left, "FECHAR", btnGray)) SetState(State.Menu); }
+        if (tutPage < 2) { if (Button(right, "PRÓXIMO", btnGreen)) tutPage++; }
+        else { if (Button(right, "ENTENDI!", btnGreen)) SetState(State.Menu); }
+    }
+
     void DrawSoundButton(float W)
     {
         soundRect = new Rect(W - 128f, 14f, 112f, 50f);
@@ -1511,10 +1827,26 @@ public class PenaltyGame : MonoBehaviour
         }
 
         int fs = narrow ? 18 : 22;
-        DrawText(new Rect(0f, 566f, W, 30f), TouchLike() ? "Arraste para mirar e solte para chutar." : "Clique no gol para chutar.", fs, Color.white, TextAnchor.MiddleCenter, 1);
-        DrawText(new Rect(0f, 600f, W, 30f), "O goleiro fica mais esperto a cada gol!", fs, new Color(1f, 0.78f, 0.45f), TextAnchor.MiddleCenter, 1);
+        Rect tutR = new Rect(W / 2f - bw / 2f, 548f, bw, 54f);
+        if (!tutSeen)
+        {
+            // até abrir o tutorial pela primeira vez, a caixa pisca de leve
+            float a = 0.40f + 0.30f * Mathf.Sin(Time.time * 4f);
+            Color oc = GUI.color;
+            GUI.color = new Color(1f, 0.86f, 0.25f, a);
+            GUI.Box(new Rect(tutR.x - 7f, tutR.y - 7f, tutR.width + 14f, tutR.height + 14f), GUIContent.none, glowStyle);
+            GUI.color = oc;
+        }
+        if (Button(tutR, "COMO JOGAR", btnOrange))
+        {
+            tutPage = 0;
+            tutSeen = true;
+            PlayerPrefs.SetInt("tutSeen", 1);
+            SetState(State.Tutorial);
+        }
+        DrawText(new Rect(0f, 610f, W, 28f), "O goleiro fica mais esperto a cada gol!", fs, new Color(1f, 0.78f, 0.45f), TextAnchor.MiddleCenter, 1);
         if (best > 0)
-            DrawText(new Rect(0f, 640f, W, 30f), "Seu recorde: " + best, fs + 2, Gold, TextAnchor.MiddleCenter, 1);
+            DrawText(new Rect(0f, 646f, W, 30f), "Seu recorde: " + best, fs + 2, Gold, TextAnchor.MiddleCenter, 1);
     }
 
     void DrawGameOver(float W, float H, bool narrow)

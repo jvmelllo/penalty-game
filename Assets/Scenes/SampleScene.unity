@@ -402,9 +402,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 99a758549a30a70449494b3cd9f856e4, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::DreamloLeaderboard
-  privateCode: HpTp8hBJZkGmZetxKN-1QAgutS2mGrdEmT3bgl9KtTYg
-  publicCode: 6aeb45808f40bb08a4c4a975
-  baseUrl: http://dreamlo.com/lb/
+  serverUrl: https://purple-bird-4ab0.jvam-1234mello.workers.dev
 --- !u!4 &1020961976
 Transform:
   m_ObjectHideFlags: 0
