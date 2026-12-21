@@ -205,4 +205,68 @@ public static class Teams
             default: return Mathf.Abs(v - 0.55f) < 0.12f ? tm.c2 : tm.c1;                    // faixa no meio
         }
     }
+
+    // ---------- torcida de cada time (campanha) ----------
+    // Comportamentos (até 3 por time). O bandeirão com o escudo aparece para todos.
+    public const int Festa = 1;          // a torcida pula o tempo todo
+    public const int Bandeiras = 2;      // bandeirinhas tremulando na arquibancada
+    public const int Sinalizador = 4;    // fumaça colorida subindo
+    public const int PoDeArroz = 8;      // nuvem branca (tradição do Fluminense)
+    public const int PapelPicado = 16;   // papel picado caindo
+    public const int Avalanche = 32;     // pulo bem maior quando o time comemora
+
+    struct Fans { public string[] chants; public int behaviors; public Fans(int b, params string[] c) { behaviors = b; chants = c; } }
+
+    // até 3 gritos por torcida (apelidos e gritos curtos, que aparecem nas faixas)
+    static readonly Dictionary<string, Fans> FansByTag = new Dictionary<string, Fans>
+    {
+        { "FLA", new Fans(Festa | Bandeiras | Sinalizador, "MENGÃO!", "NAÇÃO RUBRO-NEGRA", "DÁ-LHE MENGO") },
+        { "PAL", new Fans(Bandeiras | PapelPicado | Festa, "DÁ-LHE PORCO", "AVANTI PALESTRA", "VERDÃO!") },
+        { "CRU", new Fans(Bandeiras | Sinalizador | Festa, "CABULOSO!", "VAMOS CRUZEIRO", "RAPOSA!") },
+        { "FLU", new Fans(PoDeArroz | Bandeiras | Festa, "NENSE!", "TRICOLOR DE CORAÇÃO", "VAMOS FLU") },
+        { "CAM", new Fans(Festa | Bandeiras | Sinalizador, "GALO!", "VAMOS GALO", "GALO DOIDO") },
+        { "SAO", new Fans(Bandeiras | PapelPicado | Festa, "TRICOLOR!", "VAMOS SÃO PAULO", "SOBERANO") },
+        { "COR", new Fans(Avalanche | Sinalizador | Bandeiras, "VAI CORINTHIANS", "TIMÃO!", "FIEL!") },
+        { "BAH", new Fans(PapelPicado | Festa | Bandeiras, "BAHÊA!", "ESQUADRÃO!", "VAMOS TRICOLOR") },
+        { "GRE", new Fans(Avalanche | Bandeiras | Sinalizador, "AVALANCHE!", "VAMOS GRÊMIO", "IMORTAL") },
+        { "SAN", new Fans(Bandeiras | Festa, "PEIXE!", "VAMOS SANTOS", "ALVINEGRO PRAIANO") },
+        { "VAS", new Fans(Sinalizador | Bandeiras | Festa, "VASCÃO!", "GIGANTE DA COLINA", "VAMOS VASCO") },
+        { "BRA", new Fans(Festa | Bandeiras, "MASSA BRUTA!", "VAMOS BRAGANTINO") },
+        { "CAP", new Fans(Sinalizador | Festa | Bandeiras, "FURACÃO!", "VAMOS ATHLETICO") },
+        { "FOR", new Fans(Bandeiras | Sinalizador | Festa, "LEÃO!", "VAMOS FORTALEZA", "TRICOLOR DO PICI") },
+        { "MIR", new Fans(Festa | PapelPicado, "VAMOS MIRASSOL", "LEÃO CAIPIRA") },
+        { "VIT", new Fans(Festa | Bandeiras | Sinalizador, "LEÃO DA BARRA!", "VAMOS VITÓRIA") },
+        { "CFC", new Fans(Bandeiras | Festa, "COXA!", "VAMOS COXA") },
+        { "JUV", new Fans(Bandeiras | Festa, "PAPO!", "VAMOS JUVENTUDE") },
+        { "NOV", new Fans(Festa | PapelPicado, "TIGRE DO VALE", "VAMOS NOVORIZONTINO") },
+        { "VIL", new Fans(Festa | Bandeiras, "TIGRÃO!", "VAMOS VILA") },
+        { "BOT", new Fans(Bandeiras | Festa | Sinalizador, "FOGÃO!", "GLORIOSO!", "VAMOS BOTAFOGO") },
+        { "INT", new Fans(Bandeiras | Sinalizador | Festa, "COLORADO!", "VAMOS INTER", "CLUBE DO POVO") },
+        { "CEA", new Fans(Festa | Bandeiras | Sinalizador, "VOZÃO!", "VAMOS CEARÁ") },
+        { "SPT", new Fans(Festa | Sinalizador | Bandeiras, "LEÃO!", "VAMOS SPORT", "CAZÁ, CAZÁ") },
+        { "GOI", new Fans(Bandeiras | Festa, "ESMERALDINO!", "VAMOS GOIÁS") },
+        { "ACG", new Fans(Sinalizador | Festa, "DRAGÃO!", "VAMOS DRAGÃO") },
+        { "AME", new Fans(Bandeiras | Festa, "COELHO!", "VAMOS AMÉRICA") },
+        { "CHP", new Fans(Bandeiras | Festa, "VAMOS CHAPE", "FORÇA CHAPE", "VERDÃO DO OESTE") },
+        { "REM", new Fans(Festa | Bandeiras | Sinalizador, "LEÃO AZUL", "VAMOS REMO", "FENÔMENO AZUL") },
+        { "CRB", new Fans(Festa | Bandeiras, "GALO DA PAJUÇARA", "VAMOS CRB") },
+        { "NAU", new Fans(Festa | Bandeiras, "TIMBU!", "VAMOS NÁUTICO") },
+        { "SCZ", new Fans(Festa | Sinalizador | Bandeiras, "COBRA CORAL", "MAIS QUERIDO", "VAMOS SANTA") },
+        { "AVA", new Fans(Bandeiras | Festa, "LEÃO DA ILHA", "VAMOS AVAÍ") },
+        { "FIG", new Fans(Bandeiras | Festa, "FIGUEIRA!", "VAMOS FIGUEIRENSE") },
+        { "PAY", new Fans(Festa | Bandeiras | Sinalizador, "PAPÃO!", "VAMOS PAYSANDU", "BICOLOR!") },
+        { "CSA", new Fans(Festa | Bandeiras, "AZULÃO!", "VAMOS CSA") },
+    };
+
+    public static string[] Chants(int i)
+    {
+        if (i < 0 || i >= All.Length) return new string[0];
+        return FansByTag.TryGetValue(All[i].tag, out var f) ? f.chants : new[] { "VAMOS " + All[i].name.ToUpperInvariant() };
+    }
+
+    public static int Behaviors(int i)
+    {
+        if (i < 0 || i >= All.Length) return 0;
+        return FansByTag.TryGetValue(All[i].tag, out var f) ? f.behaviors : Festa;
+    }
 }

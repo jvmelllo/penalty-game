@@ -130,6 +130,18 @@ public class PenaltyGame : MonoBehaviour
     float defDiveAt;
     readonly List<SpriteRenderer> keeperJersey = new List<SpriteRenderer>();
     SpriteRenderer keeperStripe;
+    // estádio a caráter (campanha): torcida inteira do adversário
+    readonly List<SpriteRenderer> crowdRenderers = new List<SpriteRenderer>();
+    Sprite crowdDefaultSprite;
+    readonly Dictionary<int, Sprite> crowdTeamSprites = new Dictionary<int, Sprite>();
+    Transform fanRoot;
+    int fanTeam = -1, fanBehaviors;
+    readonly List<Transform> bigFlags = new List<Transform>(), smallFlags = new List<Transform>();
+    readonly List<float> bigFlagBaseY = new List<float>();
+    float fanFxTimer;
+    // placas de "títulos" na parede verde
+    readonly Dictionary<string, List<DreamloLeaderboard.Entry>> topByBoard = new Dictionary<string, List<DreamloLeaderboard.Entry>>();
+    readonly HashSet<string> topRequested = new HashSet<string>();
     static readonly Color DefaultJersey = new Color(0.98f, 0.80f, 0.12f);
     static readonly Color DefaultStripe = new Color(0.90f, 0.52f, 0.08f);
 
@@ -289,7 +301,9 @@ public class PenaltyGame : MonoBehaviour
                                 new Vector2(i * crowdW, BoardBase + BoardH + crowdH / 2f),
                                 new Vector2(crowdW, crowdH), -90, crowdRoot);
             cs.flipX = (i != 0);
+            crowdRenderers.Add(cs);
         }
+        crowdDefaultSprite = crowdSprite;
 
         // ---- placas de publicidade ----
         var boardSprite = ProceduralArt.ToSprite(ProceduralArt.Boards(1600, 100));
@@ -627,6 +641,7 @@ public class PenaltyGame : MonoBehaviour
         DreamloLeaderboard.Instance.SubmitScore(playerName, score, ok =>
         {
             submitStatus = ok ? "Pontuação enviada!" : "Falha ao enviar. Verifique a internet.";
+            topByBoard.Remove(LevelBoards[level]);
             LoadRanking();
         }, LevelBoards[level]);
     }
@@ -798,6 +813,8 @@ public class PenaltyGame : MonoBehaviour
         botKicking = false;
         if (matchOutcome > 0)
         {
+            if (Teams.AreRivals(myTeam, oppTeam))
+                PlayerPrefs.SetInt("classicos_vencidos", PlayerPrefs.GetInt("classicos_vencidos", 0) + 1);
             campaignWins++;
             if (campaignWins == TicketAtScore && DreamloLeaderboard.Instance != null)
                 DreamloLeaderboard.Instance.BeginRun(CampaignBoard);
@@ -805,6 +822,7 @@ public class PenaltyGame : MonoBehaviour
             if (campaignStage >= campaignOrder.Count)
             {
                 campaignChampion = true;
+                AddCampaignTitle(Teams.All[myTeam].tag);
                 EndCampaign();
             }
         }
@@ -839,6 +857,7 @@ public class PenaltyGame : MonoBehaviour
         DreamloLeaderboard.Instance.SubmitScore(playerName, campaignWins, ok =>
         {
             submitStatus = ok ? "Vitórias enviadas ao ranking!" : "Falha ao enviar. Verifique a internet.";
+            topByBoard.Remove(CampaignBoard);
         }, CampaignBoard);
     }
 
@@ -1222,10 +1241,12 @@ public class PenaltyGame : MonoBehaviour
             ballVel = Vector2.zero;
             SpawnRing(shotTarget, new Color(1f, 0.88f, 0.25f, 0.95f), 3.2f, 0.6f);
             Confetti(shotTarget, 36, 5f);
-            ConfettiRain(50);
+            if (!matchMode) ConfettiRain(50);
         }
         if (matchMode)
         {
+            // a torcida é toda do adversário: festa no gol deles e no seu erro, silêncio no seu gol
+            crowdPulse = (botKicking ? resultKind == 0 : resultKind != 0) ? 1f : 0f;
             if (botKicking) kicksTheirs.Add(resultKind == 0);
             else kicksMine.Add(resultKind == 0);
             matchOutcome = MatchCheck();
@@ -1389,6 +1410,9 @@ public class PenaltyGame : MonoBehaviour
         netPulse = Mathf.MoveTowards(netPulse, 0f, dt * 1.6f);
         crowdPulse = Mathf.MoveTowards(crowdPulse, 0f, dt * 0.8f);
         FitCamera();
+
+        int wantFans = (matchMode || state == State.MatchIntro || state == State.MatchEnd) ? oppTeam : -1;
+        if (wantFans != fanTeam) SetStadiumTeam(wantFans);
 
         switch (state)
         {
@@ -1681,7 +1705,11 @@ public class PenaltyGame : MonoBehaviour
         netT.position = new Vector3(GoalCenter.x + pull.x, GoalCenter.y + pull.y, 0f);
 
         // torcida pula
-        crowdRoot.localPosition = new Vector3(0f, Mathf.Abs(Mathf.Sin(Time.time * 13f)) * 0.18f * crowdPulse, 0f);
+        float jump = (fanBehaviors & Teams.Avalanche) != 0 ? 0.45f : 0.18f;
+        float party = (fanBehaviors & Teams.Festa) != 0 ? 0.05f : 0f;
+        crowdRoot.localPosition = new Vector3(0f, Mathf.Abs(Mathf.Sin(Time.time * 13f)) * jump * crowdPulse
+                                                 + Mathf.Abs(Mathf.Sin(Time.time * 7f)) * party, 0f);
+        UpdateFans(dt);
 
         // flashes de câmera na arquibancada
         if (goalFlash > 0f && cam != null)
@@ -1928,6 +1956,8 @@ public class PenaltyGame : MonoBehaviour
             case State.Result:
             case State.DefWait:
             {
+                DrawWallPlaques(W, H);
+                if (fanTeam >= 0) DrawFanBanner(W);
                 if (matchMode) DrawMatchHud(W, narrow);
                 else DrawHud(narrow);
                 if (state == State.Result) DrawBanner(W, H, narrow);
@@ -1949,7 +1979,7 @@ public class PenaltyGame : MonoBehaviour
             }
 
             case State.TeamSelect: DrawTeamSelect(W, H, narrow); break;
-            case State.MatchIntro: DrawMatchIntro(W, H, narrow); break;
+            case State.MatchIntro: if (fanTeam >= 0) DrawFanBanner(W); DrawMatchIntro(W, H, narrow); break;
             case State.MatchEnd: DrawMatchEnd(W, H, narrow); break;
             case State.Menu: DrawMenu(W, H, narrow); break;
             case State.GameOver: DrawGameOver(W, H, narrow); break;
@@ -2567,8 +2597,6 @@ public class PenaltyGame : MonoBehaviour
         textMaxW = cw - 24f;
 
         float by = gy + rows * cellH + 6f;
-        if (!narrow)
-            DrawText(new Rect(0f, by, W, 26f), "Série A 2027 + extras (os extras só aparecem como adversários se forem rivais do seu time).", 17, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
         float bw = Mathf.Min(300f, (cw - 50f) / 2f);
         float yb = Mathf.Min(narrow ? by + 4f : by + 40f, 640f);
         if (Button(new Rect(W / 2f - bw - 6f, yb, bw, 60f), "VOLTAR", btnGray)) SetState(State.Menu);
@@ -2700,5 +2728,269 @@ public class PenaltyGame : MonoBehaviour
                 SetState(State.Menu);
             }
         }
+    }
+    // =========================================================
+    // Estádio a caráter e placas de títulos (v3 fase 3)
+    // =========================================================
+    void SetStadiumTeam(int team)
+    {
+        fanTeam = team;
+        fanBehaviors = team >= 0 ? Teams.Behaviors(team) : 0;
+        Sprite sp = crowdDefaultSprite;
+        if (team >= 0 && (!crowdTeamSprites.TryGetValue(team, out sp) || sp == null))
+        {
+            var t = Teams.All[team];
+            Color dark = Color.Lerp(t.c1, Color.black, 0.3f);
+            var shirts = new[] { t.c1, t.c1, t.c1, dark, t.c2, t.c2 };   // quase todo mundo de camisa do time
+            sp = ProceduralArt.ToSprite(ProceduralArt.Crowd(1024, 384, 42 + team, shirts));
+            crowdTeamSprites[team] = sp;
+        }
+        foreach (var r in crowdRenderers) if (r != null) r.sprite = sp;
+
+        if (fanRoot != null) Destroy(fanRoot.gameObject);
+        fanRoot = null;
+        bigFlags.Clear();
+        bigFlagBaseY.Clear();
+        smallFlags.Clear();
+        if (team >= 0) BuildFans(team);
+    }
+
+    void BuildFans(int team)
+    {
+        var t = Teams.All[team];
+        fanRoot = new GameObject("TorcidaDoTime").transform;
+        fanRoot.SetParent(crowdRoot, false);
+        float baseY = BoardBase + BoardH;
+
+        // dois bandeirões com o escudo, um de cada lado do gol
+        Texture2D shield = Teams.Shield(team);
+        Sprite shieldSprite = shield != null
+            ? Sprite.Create(shield, new Rect(0, 0, shield.width, shield.height), new Vector2(0.5f, 0.5f), shield.height)
+            : null;
+        for (int side = -1; side <= 1; side += 2)
+        {
+            var flag = new GameObject("Bandeirao").transform;
+            flag.SetParent(fanRoot, false);
+            float y = baseY + 0.85f;                         // a faixa de torcida visível tem ~1.7 de altura
+            flag.localPosition = new Vector3(side * 6.8f, y, 0f);
+            MakeSprite("Borda", squareSprite, t.c2, Vector2.zero, new Vector2(3.4f, 1.6f), -89, flag);
+            MakeSprite("Pano", squareSprite, t.c1, Vector2.zero, new Vector2(3.2f, 1.4f), -88, flag);
+            MakeSprite("Faixa", squareSprite, t.c2, Vector2.zero, new Vector2(3.2f, 0.22f), -88, flag);
+            if (shieldSprite != null)
+                MakeSprite("Escudo", shieldSprite, Color.white, Vector2.zero, new Vector2(1.25f, 1.25f), -87, flag);
+            bigFlags.Add(flag);
+            bigFlagBaseY.Add(y);
+        }
+
+        // bandeirinhas tremulando
+        if ((fanBehaviors & Teams.Bandeiras) != 0)
+        {
+            for (int i = 0; i < 14; i++)
+            {
+                float x = -15f + i * 2.3f + Random.Range(-0.4f, 0.4f);
+                if (Mathf.Abs(Mathf.Abs(x) - 6.8f) < 2.1f) continue;      // não cobre os bandeirões
+                var f = new GameObject("Bandeirinha").transform;
+                f.SetParent(fanRoot, false);
+                f.localPosition = new Vector3(x, baseY + Random.Range(0.45f, 1.3f), 0f);
+                MakeSprite("Mastro", squareSprite, new Color(0.15f, 0.12f, 0.1f), new Vector2(0f, -0.35f), new Vector2(0.05f, 0.9f), -88, f);
+                MakeSprite("Pano", squareSprite, (i % 2 == 0) ? t.c1 : t.c2, new Vector2(0.32f, 0f), new Vector2(0.62f, 0.42f), -88, f);
+                smallFlags.Add(f);
+            }
+        }
+    }
+
+    void UpdateFans(float dt)
+    {
+        if (fanTeam < 0) return;
+        float tm = Time.time;
+        for (int i = 0; i < bigFlags.Count; i++)
+        {
+            var f = bigFlags[i];
+            if (f == null) continue;
+            float ph = i * 1.7f;
+            // o bandeirão sobe quando a torcida comemora
+            f.localPosition = new Vector3(f.localPosition.x, bigFlagBaseY[i] + crowdPulse * 0.25f + Mathf.Sin(tm * 2.2f + ph) * 0.08f, 0f);
+            f.localRotation = Quaternion.Euler(0f, 0f, Mathf.Sin(tm * 1.8f + ph) * 3f);
+            f.localScale = new Vector3(1f, 1f + Mathf.Sin(tm * 3.1f + ph) * 0.04f, 1f);
+        }
+        for (int i = 0; i < smallFlags.Count; i++)
+            if (smallFlags[i] != null) smallFlags[i].localRotation = Quaternion.Euler(0f, 0f, Mathf.Sin(tm * 6f + i) * 14f);
+
+        if (cam == null) return;
+        fanFxTimer -= dt;
+        if (fanFxTimer > 0f) return;
+        fanFxTimer = 0.25f;
+        var tt = Teams.All[fanTeam];
+        float aspect = (float)Screen.width / Mathf.Max(1, Screen.height);
+        float halfW = cam.orthographicSize * aspect;
+        float baseY = BoardBase + BoardH + 0.4f;
+        if ((fanBehaviors & Teams.Sinalizador) != 0)
+        {
+            Color c = tt.c1; c.a = 0.35f;
+            Spawn(new Vector2(Random.Range(-halfW, halfW), baseY + Random.Range(0f, 1f)), new Vector2(Random.Range(-0.2f, 0.2f), 0.7f),
+                  c, 0.6f, 2.4f, -0.05f, 0.4f, 0.9f, true, 1f);
+        }
+        if ((fanBehaviors & Teams.PoDeArroz) != 0 && (crowdPulse > 0.2f || Random.value < 0.3f))
+        {
+            for (int k = 0; k < 2; k++)
+                Spawn(new Vector2(Random.Range(-halfW, halfW), baseY + Random.Range(0f, 2f)), new Vector2(Random.Range(-0.3f, 0.3f), 0.5f),
+                      new Color(1f, 1f, 1f, 0.45f), 0.7f, 2.0f, -0.05f, 0.4f, 1.1f, true, 1f);
+        }
+        if ((fanBehaviors & Teams.PapelPicado) != 0 && (crowdPulse > 0.2f || Random.value < 0.4f))
+        {
+            float top = cam.transform.position.y + cam.orthographicSize;
+            for (int k = 0; k < 3; k++)
+                Spawn(new Vector2(Random.Range(-halfW, halfW), top + Random.Range(0f, 1f)), new Vector2(Random.Range(-0.6f, 0.6f), -1.6f),
+                      (k % 2 == 0) ? tt.c1 : tt.c2, 0.12f, 3.0f, 0.4f, 0.3f, 0f, false, 1.5f);
+        }
+    }
+
+    Vector2 WorldToGui(Vector2 w)
+    {
+        Vector3 sp = cam.WorldToScreenPoint(new Vector3(w.x, w.y, 0f));
+        return new Vector2(sp.x / guiScale, (Screen.height - sp.y) / guiScale);
+    }
+
+    static float Lum(Color c) { return 0.299f * c.r + 0.587f * c.g + 0.114f * c.b; }
+
+    // faixa da torcida sobre as placas: os gritos do time passando
+    void DrawFanBanner(float W)
+    {
+        if (cam == null || fanTeam < 0) return;
+        var t = Teams.All[fanTeam];
+        Vector2 a = WorldToGui(new Vector2(0f, BoardBase + BoardH));
+        Vector2 b = WorldToGui(new Vector2(0f, BoardBase));
+        Rect r = new Rect(0f, a.y, W, b.y - a.y);
+        Color bg = t.c1; bg.a = 0.97f;
+        FillRect(r, bg);
+        FillRect(new Rect(0f, r.y, W, r.height * 0.12f), t.c2);
+        FillRect(new Rect(0f, r.yMax - r.height * 0.12f, W, r.height * 0.12f), t.c2);
+        Color tc = Lum(t.c1) > 0.55f ? (Lum(t.c2) < 0.45f ? t.c2 : new Color(0.08f, 0.08f, 0.1f)) : (Lum(t.c2) > 0.6f ? t.c2 : Color.white);
+
+        string line = "";
+        foreach (var c in Teams.Chants(fanTeam)) line += c + "        ";
+        int fs = Mathf.Clamp(Mathf.RoundToInt(r.height * 0.55f), 12, 30);
+        float old = textMaxW;
+        textMaxW = 0f;
+        float segW = Mathf.Max(200f, line.Length * fs * 0.62f);
+        float off = (Time.time * 60f) % segW;
+        for (float x = -off; x < W; x += segW)
+            DrawText(new Rect(x, r.y, segW, r.height), line, fs, tc, TextAnchor.MiddleLeft, 0);
+        textMaxW = old;
+    }
+
+    string CurrentBoard() { return (matchMode || state == State.MatchIntro || state == State.MatchEnd) ? CampaignBoard : LevelBoards[level]; }
+
+    List<DreamloLeaderboard.Entry> TopOf(string board)
+    {
+        if (topByBoard.TryGetValue(board, out var l)) return l;
+        if (!topRequested.Contains(board) && DreamloLeaderboard.Instance != null)
+        {
+            topRequested.Add(board);
+            DreamloLeaderboard.Instance.GetTop(3, list => { topByBoard[board] = list; topRequested.Remove(board); }, board);
+        }
+        return null;
+    }
+
+    static Dictionary<string, int> LoadCampaignTitles()
+    {
+        var d = new Dictionary<string, int>();
+        foreach (var part in PlayerPrefs.GetString("titulos_campanha", "").Split(','))
+        {
+            var kv = part.Split('=');
+            if (kv.Length == 2 && int.TryParse(kv[1], out int n)) d[kv[0]] = n;
+        }
+        return d;
+    }
+
+    static void AddCampaignTitle(string tag)
+    {
+        var d = LoadCampaignTitles();
+        d[tag] = (d.TryGetValue(tag, out int n) ? n : 0) + 1;
+        var parts = new List<string>();
+        foreach (var kv in d) parts.Add(kv.Key + "=" + kv.Value);
+        PlayerPrefs.SetString("titulos_campanha", string.Join(",", parts));
+    }
+
+    // duas placas na parede verde ao lado do gol: títulos do modo (top 3) e os seus títulos
+    void DrawWallPlaques(float W, float H)
+    {
+        if (cam == null) return;
+        float aspect = (float)Screen.width / Mathf.Max(1, Screen.height);
+        float halfW = cam.orthographicSize * aspect;
+        float inner = GoalW / 2f + PostW + 0.6f, outer = halfW - 0.3f;
+        if (outer - inner < 2.6f) return;                       // tela estreita: sem espaço ao lado do gol
+        float yTop = BoardBase - 0.3f, yBot = GoalLineY + 0.3f;
+        Vector2 lt = WorldToGui(new Vector2(-outer, yTop)), lb = WorldToGui(new Vector2(-inner, yBot));
+        Vector2 rt = WorldToGui(new Vector2(inner, yTop)), rb = WorldToGui(new Vector2(outer, yBot));
+        Rect left = new Rect(lt.x, lt.y, lb.x - lt.x, lb.y - lt.y);
+        Rect right = new Rect(rt.x, rt.y, rb.x - rt.x, rb.y - rt.y);
+        if (left.width < 140f) return;
+
+        float old = textMaxW;
+        textMaxW = 0f;
+        bool camp = CurrentBoard() == CampaignBoard;
+        string modeName = camp ? "Campanha" : LevelTitles[level];
+        string unit = camp ? "vit." : "gols";
+
+        // ---- títulos do modo ----
+        DrawPlaque(left);
+        float rowH = Mathf.Min(34f, left.height / 4.4f);
+        int fs = Mathf.Clamp(Mathf.RoundToInt(rowH * 0.58f), 11, 20);
+        DrawText(new Rect(left.x, left.y + 4f, left.width, rowH), "TÍTULOS DO MODO - " + modeName.ToUpperInvariant(), fs, Gold, TextAnchor.MiddleCenter, 1);
+        var top = TopOf(CurrentBoard());
+        if (top == null) DrawText(new Rect(left.x, left.y + rowH * 1.6f, left.width, rowH), "carregando...", fs, Color.white, TextAnchor.MiddleCenter, 1);
+        else if (top.Count == 0) DrawText(new Rect(left.x, left.y + rowH * 1.6f, left.width, rowH), "ainda sem campeões", fs, Color.white, TextAnchor.MiddleCenter, 1);
+        else
+        {
+            for (int i = 0; i < Mathf.Min(3, top.Count); i++)
+            {
+                float y = left.y + 6f + rowH * (1.1f + i);
+                var e = top[i];
+                DrawText(new Rect(left.x + 10f, y, 34f, rowH), (i + 1) + "º", fs, i == 0 ? Gold : Color.white, TextAnchor.MiddleLeft, 1);
+                for (int k = 0; k < 3 - i; k++)                    // estrelas: 3, 2 e 1
+                    FillDisc(new Vector2(left.x + 46f + k * (fs * 0.75f), y + rowH / 2f), fs * 0.5f, Gold);
+                float nx = left.x + 52f + 3 * fs * 0.75f;
+                DrawText(new Rect(nx, y, left.xMax - nx - 74f, rowH), e.name, fs, Color.white, TextAnchor.MiddleLeft, 1);
+                DrawText(new Rect(left.xMax - 74f, y, 64f, rowH), e.score + " " + unit, fs, Gold, TextAnchor.MiddleRight, 1);
+            }
+        }
+
+        // ---- seus títulos ----
+        DrawPlaque(right);
+        DrawText(new Rect(right.x, right.y + 4f, right.width, rowH), "SEUS TÍTULOS", fs, Gold, TextAnchor.MiddleCenter, 1);
+        var lines = new List<string>();
+        if (camp)
+        {
+            lines.Add("Recorde: " + bestCampaign + " vitórias");
+            var titles = LoadCampaignTitles();
+            if (titles.Count == 0) lines.Add("Campeão: ainda não");
+            else
+            {
+                string s2 = "";
+                int c = 0;
+                foreach (var kv in titles) { if (c++ >= 2) break; s2 += (s2.Length > 0 ? ", " : "") + kv.Key + " x" + kv.Value; }
+                lines.Add("Campeão com " + s2);
+            }
+            lines.Add("Clássicos vencidos: " + PlayerPrefs.GetInt("classicos_vencidos", 0));
+        }
+        else
+        {
+            for (int lv = 0; lv < 3; lv++)
+                lines.Add("Recorde " + LevelTitles[lv] + ": " + PlayerPrefs.GetInt(BestKey(lv), 0) + " gols");
+        }
+        for (int i = 0; i < lines.Count; i++)
+            DrawText(new Rect(right.x + 12f, right.y + 6f + rowH * (1.1f + i), right.width - 24f, rowH), lines[i], fs, Color.white, TextAnchor.MiddleLeft, 1);
+        textMaxW = old;
+    }
+
+    void DrawPlaque(Rect r)
+    {
+        FillRect(r, new Color(0.04f, 0.20f, 0.09f, 0.92f));
+        Color edge = new Color(0.73f, 0.46f, 0.09f, 0.95f);
+        FillRect(new Rect(r.x, r.y, r.width, 2f), edge);
+        FillRect(new Rect(r.x, r.yMax - 2f, r.width, 2f), edge);
+        FillRect(new Rect(r.x, r.y, 2f, r.height), edge);
+        FillRect(new Rect(r.xMax - 2f, r.y, 2f, r.height), edge);
     }
 }

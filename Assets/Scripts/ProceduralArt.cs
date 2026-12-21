@@ -176,6 +176,12 @@ public static class ProceduralArt
     // Arquibancada lotada: fileiras de torcedores de várias cores
     public static Texture2D Crowd(int w, int h, int seed)
     {
+        return Crowd(w, h, seed, null);
+    }
+
+    // shirtsOverride: cores das camisas (ex.: as do time na campanha). null = torcida variada.
+    public static Texture2D Crowd(int w, int h, int seed, Color[] shirtsOverride)
+    {
         var rnd = new System.Random(seed);
         var px = new Color[w * h];
         for (int y = 0; y < h; y++)
@@ -189,6 +195,7 @@ public static class ProceduralArt
             new Color(0.95f, 0.80f, 0.10f), new Color(0.10f, 0.55f, 0.25f), new Color(0.15f, 0.35f, 0.80f),
             new Color(0.93f, 0.93f, 0.95f), new Color(0.85f, 0.15f, 0.15f), new Color(0.95f, 0.50f, 0.10f)
         };
+        if (shirtsOverride != null && shirtsOverride.Length > 0) shirts = shirtsOverride;
         Color[] skins =
         {
             new Color(0.96f, 0.80f, 0.65f), new Color(0.80f, 0.58f, 0.42f),
