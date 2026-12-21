@@ -10,9 +10,20 @@ using UnityEngine.InputSystem;
 // v3 fase 1: chute na grama quica e entra no gol; "NA TRAVE!" só quando o toque cai em cima da trave/travessão;
 // goleiro fica na linha do gol e defende com a mão (bola alta/média) ou com o pé (bola baixa); no celular,
 // arrasta para mirar e solta para chutar. A chance de defender continua a mesma de antes.
+//
+// v3 fase 2: três níveis, escolhidos no menu. Os chutes são agrupados em séries ("melhor de N"):
+// Fácil = melhor de 5 (faça 3 gols a cada 5 chutes), Médio = melhor de 3 (2 a cada 3), Difícil = errou, acabou.
+// A série termina assim que está decidida, como numa disputa de pênaltis de verdade. A pontuação é o total de gols.
+// Cada nível tem o seu recorde local e o seu ranking online (quadros facil, medio e dificil).
+// Também na fase 2: gol 10% maior (8.8 x 3.3) e linhas da área com perspectiva igual.
+//
+// v3 fase 3: CAMPANHA (modo realista). Você escolhe um time (Série A 2027 + extras, veja Teams.cs) e enfrenta
+// os outros, do mais fraco ao mais forte, com os rivais no fim. Cada jogo é uma disputa de pênaltis de verdade:
+// 5 cobranças para cada lado, depois morte súbita. Você bate e também defende (clique onde o goleiro vai pular).
+// Perdeu um jogo, a campanha acaba; o número de vitórias vai para o ranking "campanha".
 public class PenaltyGame : MonoBehaviour
 {
-    enum State { Menu, Aiming, Shooting, Result, GameOver, Ranking, Tutorial }
+    enum State { Menu, Aiming, Shooting, Result, GameOver, Ranking, Tutorial, TeamSelect, MatchIntro, DefWait, MatchEnd }
 
     // ---------- Ajustes de gameplay (mexa à vontade) ----------
     [Header("Gameplay")]
@@ -28,27 +39,37 @@ public class PenaltyGame : MonoBehaviour
     [SerializeField, Range(0f, 0.8f)] float sideBias = 0.3f; // lado em que o goleiro está defende mais; lado oposto, menos
 
     // ---------- Geometria do campo (unidades do mundo) ----------
-    static readonly Vector2 GoalCenter = new Vector2(0f, 2.6f);
-    const float GoalW = 8f;
-    const float GoalH = 3f;
+    static readonly Vector2 GoalCenter = new Vector2(0f, 2.75f);
+    const float GoalW = 8.8f;                        // gol 10% maior que na v3 fase 1 (era 8 x 3), mesma proporção
+    const float GoalH = 3.3f;
     const float GoalLineY = 1.1f;                    // GoalCenter.y - GoalH / 2
+    const float FieldVanishY = 60f;                  // ponto de fuga (x = 0) para onde apontam as laterais das duas áreas
     static readonly Vector2 BallStart = new Vector2(0f, -3.4f);
     static readonly Vector2 KeeperStart = new Vector2(0f, 1.95f);
     const float BallSize = 0.7f;
     const float CamY = 1.4f;                         // a câmera olha um pouco para cima, para mostrar a torcida
-    const float BoardBase = 4.28f;                   // base das placas de publicidade (logo acima do travessão)
+    const float BoardBase = 4.58f;                   // base das placas de publicidade (logo acima do travessão: 2.75 + 1.65 + 0.18)
     const float BoardH = 0.7f;
 
     // ---------- Ranking online ----------
     const int MinScoreForRanking = 3;                // até 2 gols não vai para o ranking
     const int TicketAtScore = 2;                     // o bilhete da partida é pedido ao fazer este gol (precisa bater com FREE_POINTS do servidor)
 
+    // ---------- Níveis (v3 fase 2) ----------
+    const int LvFacil = 0, LvMedio = 1, LvDificil = 2;
+    static readonly string[] LevelNames = { "FÁCIL", "MÉDIO", "DIFÍCIL" };
+    static readonly string[] LevelTitles = { "Fácil", "Médio", "Difícil" };
+    static readonly string[] LevelBoards = { "facil", "medio", "dificil" };   // quadros do servidor
+    static readonly int[] LevelSeries = { 5, 3, 1 };                           // melhor de 5, melhor de 3, errou acabou
+    static readonly string[] LevelRules = { "A cada 5 chutes, faça 3 gols", "A cada 3 chutes, faça 2 gols", "Errou uma vez, acabou" };
+    static readonly Color[] LevelColors = { new Color(0.45f, 0.95f, 0.50f), new Color(1f, 0.74f, 0.26f), new Color(1f, 0.48f, 0.38f) };
+
     // ---------- Traves, quique e goleiro (v3 fase 1) ----------
     const float PostW = 0.18f;                       // espessura das traves (igual ao desenho do gol)
     const float PostHitMargin = 0.12f;               // folga em volta da trave: o toque precisa cair em cima dela (+ esta folga) para ser "na trave"
     const float BounceEntryHeight = 0.4f;            // altura (acima da linha do gol) em que a bola quicada entra no gol
     const float LowPoseMaxY = 1.8f;                  // bola abaixo disso: o goleiro defende com o pé; acima, com a mão
-    const float KeeperMaxX = 3.4f;                   // o goleiro nunca passa daqui (o gol vai até 4)
+    const float KeeperMaxX = GoalW / 2f - 0.6f;      // o goleiro nunca passa daqui (3.8; o gol vai até 4.4)
     const float KeeperMaxY = 2.9f;                   // salto máximo: a cabeça fica sempre abaixo do travessão
     const float ArmLenMax = 1.30f;                   // ombro até a ponta da luva, com o braço esticado (parado dá 0.78)
     const float LegLenMax = 0.95f;                   // quadril até a ponta da chuteira, com a perna esticada (parada dá 0.38)
@@ -80,6 +101,37 @@ public class PenaltyGame : MonoBehaviour
     string submitStatus = "";
     List<DreamloLeaderboard.Entry> ranking = new List<DreamloLeaderboard.Entry>();
     bool rankingLoading;
+    int rankingLevel = LvDificil;                    // aba aberta no ranking
+    int rankingReq;                                  // ignora respostas de abas antigas
+
+    // nível e série atual
+    int level = LvDificil;
+    readonly List<bool> seriesShots = new List<bool>();   // chutes da série atual (true = gol)
+    bool seriesWonNow, gameLostNow;                  // resultado do último chute para a série
+    string bannerSub = "";                           // linha embaixo de GOOOL! / DEFENDEU!
+
+    // ---------- Campanha / modo realista (v3 fase 3) ----------
+    const string CampaignBoard = "campanha";
+    const float DiveTime = 0.35f;                    // tempo do mergulho do goleiro até o ponto escolhido
+    const float SaveRadius = 1.0f;                   // distância da mão até a bola para defender
+    static readonly string[] RankTabNames = { "FÁCIL", "MÉDIO", "DIFÍCIL", "CAMPANHA" };
+    static readonly string[] RankTabBoards = { "facil", "medio", "dificil", CampaignBoard };
+    bool matchMode;                                  // true = jogo da campanha
+    bool botKicking;                                 // true = o adversário está batendo e você defende
+    int myTeam = -1, pickTeam = -1, oppTeam = -1;
+    readonly List<int> campaignOrder = new List<int>();
+    int campaignStage, campaignWins, bestCampaign;
+    bool campaignChampion, campaignOver, campaignRecord;
+    readonly List<bool> kicksMine = new List<bool>(), kicksTheirs = new List<bool>();
+    int matchOutcome;                                // 0 em andamento, 1 vitória, -1 derrota
+    float defKickAt, curFlight;
+    bool defDiveSet;
+    Vector2 defDive;
+    float defDiveAt;
+    readonly List<SpriteRenderer> keeperJersey = new List<SpriteRenderer>();
+    SpriteRenderer keeperStripe;
+    static readonly Color DefaultJersey = new Color(0.98f, 0.80f, 0.12f);
+    static readonly Color DefaultStripe = new Color(0.90f, 0.52f, 0.08f);
 
     // estado do chute em andamento
     float stateStart;
@@ -145,6 +197,8 @@ public class PenaltyGame : MonoBehaviour
     float textMaxW;                               // largura máxima do texto na tela atual (0 = usa a do retângulo)
     readonly GUIContent fitContent = new GUIContent();
     GUIStyle btnGreen, btnBlue, btnGray, btnSound, btnOrange, glowStyle, wrapStyle;
+    GUIStyle btnLvlOff, btnPurple;
+    GUIStyle[] btnLvlOn;
     Texture2D circleTex, ringTex;
 
     // ---------- pausa e tutorial ----------
@@ -177,8 +231,13 @@ public class PenaltyGame : MonoBehaviour
         SetupAudio();
 
         playerName = PlayerPrefs.GetString("playerName", "");
-        best = PlayerPrefs.GetInt("bestScore", 0);
+        // quem já jogava (tem recorde) continua no Difícil, que é o modo antigo; quem chega agora começa no Fácil
+        int defLevel = PlayerPrefs.GetInt("bestScore", 0) > 0 ? LvDificil : LvFacil;
+        SetLevel(PlayerPrefs.GetInt("level", defLevel));
+        rankingLevel = level;
         tutSeen = PlayerPrefs.GetInt("tutSeen", 0) == 1;
+        pickTeam = Mathf.Clamp(PlayerPrefs.GetInt("team", -1), -1, Teams.All.Length - 1);
+        bestCampaign = PlayerPrefs.GetInt("bestScore_" + CampaignBoard, 0);
         ResetRound();
         SetState(State.Menu);
     }
@@ -197,6 +256,13 @@ public class PenaltyGame : MonoBehaviour
         sr.color = c;
         sr.sortingOrder = order;
         return sr;
+    }
+
+    // x de uma linha do gramado na altura y, para uma linha que toca a linha de fundo em xAtGoalLine
+    // e segue em direção ao ponto de fuga (perspectiva leve, igual para todas as linhas)
+    static float Persp(float xAtGoalLine, float y)
+    {
+        return xAtGoalLine * (FieldVanishY - y) / (FieldVanishY - GoalLineY);
     }
 
     void Line(Transform parent, Vector2 a, Vector2 b, float width, Color c, int order)
@@ -256,12 +322,17 @@ public class PenaltyGame : MonoBehaviour
         // ---- linhas do campo ----
         Color white = new Color(1f, 1f, 1f, 0.9f);
         Line(root, new Vector2(-60f, GoalLineY), new Vector2(60f, GoalLineY), 0.08f, white, -60);      // linha de fundo
-        Line(root, new Vector2(-6.4f, -0.6f), new Vector2(6.4f, -0.6f), 0.07f, white, -60);            // pequena área
-        Line(root, new Vector2(-6.4f, -0.6f), new Vector2(-5.9f, GoalLineY), 0.07f, white, -60);
-        Line(root, new Vector2(6.4f, -0.6f), new Vector2(5.9f, GoalLineY), 0.07f, white, -60);
-        Line(root, new Vector2(-9.6f, -7.2f), new Vector2(-8.4f, GoalLineY), 0.08f, white, -60);       // grande área
-        Line(root, new Vector2(9.6f, -7.2f), new Vector2(8.4f, GoalLineY), 0.08f, white, -60);
-        Line(root, new Vector2(-9.6f, -7.2f), new Vector2(9.6f, -7.2f), 0.09f, white, -60);
+        // As laterais da pequena e da grande área apontam para o mesmo ponto de fuga, então as duas abrem
+        // no mesmo padrão (antes a pequena área abria bem mais que a grande e parecia torta).
+        const float smallX = 6.4f, smallY = -0.6f;       // pequena área: canto na linha de fundo e linha da frente
+        const float bigX = 9.0f, bigY = -7.2f;           // grande área
+        float smallFront = Persp(smallX, smallY), bigFront = Persp(bigX, bigY);
+        Line(root, new Vector2(-smallFront, smallY), new Vector2(smallFront, smallY), 0.07f, white, -60);   // pequena área
+        Line(root, new Vector2(-smallFront, smallY), new Vector2(-smallX, GoalLineY), 0.07f, white, -60);
+        Line(root, new Vector2(smallFront, smallY), new Vector2(smallX, GoalLineY), 0.07f, white, -60);
+        Line(root, new Vector2(-bigFront, bigY), new Vector2(-bigX, GoalLineY), 0.08f, white, -60);         // grande área
+        Line(root, new Vector2(bigFront, bigY), new Vector2(bigX, GoalLineY), 0.08f, white, -60);
+        Line(root, new Vector2(-bigFront, bigY), new Vector2(bigFront, bigY), 0.09f, white, -60);
 
         // marca do pênalti
         MakeSprite("Marca", circleSprite, new Color(1f, 1f, 1f, 0.9f),
@@ -374,7 +445,28 @@ public class PenaltyGame : MonoBehaviour
         MakeSprite("OlhoE", circleSprite, eye, new Vector2(-0.09f, 0.64f), new Vector2(0.07f, 0.07f), 19, k);
         MakeSprite("OlhoD", circleSprite, eye, new Vector2(0.09f, 0.64f), new Vector2(0.07f, 0.07f), 19, k);
 
+        // peças da camisa, para trocar as cores na campanha (goleiro com as cores do time que está defendendo)
+        foreach (var sr in keeperRoot.GetComponentsInChildren<SpriteRenderer>())
+        {
+            string n = sr.gameObject.name;
+            if (n == "Tronco" || n == "BracoE" || n == "BracoD" || n == "MeiaE" || n == "MeiaD") keeperJersey.Add(sr);
+            else if (n == "FaixaCamisa") keeperStripe = sr;
+        }
+
         SetArms(-55f, 55f);
+    }
+
+    void SetKeeperKit(Color jersey, Color stripe)
+    {
+        foreach (var sr in keeperJersey) if (sr != null) sr.color = jersey;
+        if (keeperStripe != null) keeperStripe.color = stripe;
+    }
+
+    void SetKeeperKitOf(int team)
+    {
+        if (team < 0) { SetKeeperKit(DefaultJersey, DefaultStripe); return; }
+        var t = Teams.All[team];
+        SetKeeperKit(t.c1, t.c2);
     }
 
     void SetArms(float left, float right)
@@ -492,12 +584,17 @@ public class PenaltyGame : MonoBehaviour
 
     void StartGame()
     {
-        playerName = (playerName ?? "").Replace("*", "").Replace("|", "").Trim();
-        if (playerName.Length == 0) playerName = "Jogador" + Random.Range(100, 999);
-        PlayerPrefs.SetString("playerName", playerName);
+        CleanPlayerName();
         score = 0;
         isRecord = false;
         submitStatus = "";
+        seriesShots.Clear();
+        seriesWonNow = false;
+        gameLostNow = false;
+        bannerSub = "";
+        matchMode = false;
+        botKicking = false;
+        SetKeeperKitOf(-1);
         SetPaused(false);
         ResetRound();
         Play(clipWhistle, 0.5f);
@@ -510,8 +607,9 @@ public class PenaltyGame : MonoBehaviour
         if (isRecord)
         {
             best = score;
-            PlayerPrefs.SetInt("bestScore", best);
+            PlayerPrefs.SetInt(BestKey(level), best);
         }
+        rankingLevel = level;                                // o ranking aberto depois mostra o nível jogado
         SetState(State.GameOver);
         ResetRound();
         Play(clipWhistle, 0.5f);
@@ -530,22 +628,339 @@ public class PenaltyGame : MonoBehaviour
         {
             submitStatus = ok ? "Pontuação enviada!" : "Falha ao enviar. Verifique a internet.";
             LoadRanking();
-        });
+        }, LevelBoards[level]);
     }
 
     void LoadRanking()
     {
         if (DreamloLeaderboard.Instance == null) return;
         rankingLoading = true;
+        int req = ++rankingReq;
         DreamloLeaderboard.Instance.GetTop(10, list =>
         {
+            if (req != rankingReq) return;                   // o jogador já trocou de aba
             ranking = list;
             rankingLoading = false;
-        });
+        }, RankTabBoards[rankingLevel]);
     }
 
-    float GuessChance() { return Mathf.Min(baseGuessChance + guessPerGoal * score, maxGuessChance); }
-    float Reach() { return Mathf.Min(baseReach + reachPerGoal * score, maxReach); }
+    // abas do ranking: 0 Fácil, 1 Médio, 2 Difícil, 3 Campanha
+    void OpenRanking(int lv)
+    {
+        rankingLevel = Mathf.Clamp(lv, 0, RankTabBoards.Length - 1);
+        ranking = new List<DreamloLeaderboard.Entry>();
+        LoadRanking();
+        if (state != State.Ranking) SetState(State.Ranking);
+    }
+
+    // ---------- Níveis e séries ----------
+    static string BestKey(int lv) { return lv == LvDificil ? "bestScore" : "bestScore_" + LevelBoards[lv]; }   // o Difícil mantém o recorde antigo
+
+    void SetLevel(int lv)
+    {
+        level = Mathf.Clamp(lv, LvFacil, LvDificil);
+        PlayerPrefs.SetInt("level", level);
+        best = PlayerPrefs.GetInt(BestKey(level), 0);
+    }
+
+    int SeriesLen() { return LevelSeries[level]; }
+    int SeriesNeed() { return SeriesLen() / 2 + 1; }                 // gols para vencer a série: 3 de 5, 2 de 3, 1 de 1
+    int SeriesMaxMiss() { return SeriesLen() - SeriesNeed() + 1; }    // erros que perdem a série: 3, 2, 1
+
+    int SeriesCount(bool goals)
+    {
+        int n = 0;
+        for (int i = 0; i < seriesShots.Count; i++) if (seriesShots[i] == goals) n++;
+        return n;
+    }
+
+    // registra o chute na série e monta a frase que aparece embaixo do resultado
+    void RegisterShot(bool goal)
+    {
+        seriesShots.Add(goal);
+        seriesWonNow = goal && SeriesCount(true) >= SeriesNeed();
+        gameLostNow = !goal && SeriesCount(false) >= SeriesMaxMiss();
+        bannerSub = "";
+        if (SeriesLen() == 1) return;                    // Difícil: nada a explicar
+        if (goal)
+        {
+            int falta = SeriesNeed() - SeriesCount(true);
+            bannerSub = seriesWonNow ? "Série vencida! Começa outra."
+                      : (falta == 1 ? "Falta 1 gol para vencer a série" : "Faltam " + falta + " gols para vencer a série");
+        }
+        else if (!gameLostNow)
+        {
+            int resta = SeriesMaxMiss() - SeriesCount(false);   // erros que ainda encerram a partida
+            bannerSub = resta == 1 ? "Cuidado: mais um erro e acabou!" : "Pode errar mais " + (resta - 1) + " vez nesta série";
+        }
+    }
+
+    // =========================================================
+    // Campanha (v3 fase 3)
+    // =========================================================
+    static int Goals(List<bool> kicks)
+    {
+        int n = 0;
+        for (int i = 0; i < kicks.Count; i++) if (kicks[i]) n++;
+        return n;
+    }
+
+    string CleanPlayerName()
+    {
+        playerName = (playerName ?? "").Replace("*", "").Replace("|", "").Trim();
+        if (playerName.Length == 0) playerName = "Jogador" + Random.Range(100, 999);
+        PlayerPrefs.SetString("playerName", playerName);
+        return playerName;
+    }
+
+    void StartCampaign()
+    {
+        if (pickTeam < 0) return;
+        CleanPlayerName();
+        myTeam = pickTeam;
+        PlayerPrefs.SetInt("team", myTeam);
+        campaignOrder.Clear();
+        campaignOrder.AddRange(Teams.CampaignOrder(myTeam));
+        campaignStage = 0;
+        campaignWins = 0;
+        campaignChampion = false;
+        campaignOver = false;
+        campaignRecord = false;
+        campaignQuit = false;
+        submitStatus = "";
+        kicksMine.Clear();
+        kicksTheirs.Clear();
+        matchOutcome = 0;
+        oppTeam = campaignOrder[0];
+        SetState(State.MatchIntro);
+    }
+
+    void StartMatch()
+    {
+        oppTeam = campaignOrder[campaignStage];
+        matchMode = true;
+        kicksMine.Clear();
+        kicksTheirs.Clear();
+        matchOutcome = 0;
+        SetPaused(false);
+        Play(clipWhistle, 0.5f);
+        NextKick();
+    }
+
+    // você bate primeiro em cada rodada; depois o adversário bate e você defende
+    void NextKick()
+    {
+        ResetRound();
+        defDiveSet = false;
+        bannerSub = "";
+        if (kicksMine.Count == kicksTheirs.Count)
+        {
+            botKicking = false;
+            SetKeeperKitOf(oppTeam);                     // quem defende é o goleiro deles
+            SetState(State.Aiming);
+        }
+        else
+        {
+            botKicking = true;
+            SetKeeperKitOf(myTeam);                      // agora o goleiro é o seu
+            defKickAt = Time.time + Random.Range(1.1f, 1.7f);
+            SetState(State.DefWait);
+        }
+    }
+
+    // 1 = você venceu, -1 = perdeu, 0 = continua. 5 cobranças cada; empate, morte súbita.
+    int MatchCheck()
+    {
+        int km = kicksMine.Count, kt = kicksTheirs.Count;
+        int m = Goals(kicksMine), t = Goals(kicksTheirs);
+        if (km <= 5 && kt <= 5)
+        {
+            if (m > t + (5 - kt)) return 1;              // nem acertando todas o adversário alcança
+            if (t > m + (5 - km)) return -1;
+            return 0;
+        }
+        if (km == kt && m != t) return m > t ? 1 : -1;   // morte súbita: decide quando a rodada fecha
+        return 0;
+    }
+
+    string MatchSubtitle()
+    {
+        string placar = Teams.All[myTeam].tag + " " + Goals(kicksMine) + " x " + Goals(kicksTheirs) + " " + Teams.All[oppTeam].tag;
+        if (matchOutcome == 0 && kicksMine.Count == 5 && kicksTheirs.Count == 5) return placar + " - morte súbita!";
+        return placar;
+    }
+
+    void EndMatch()
+    {
+        ResetRound();
+        Play(clipWhistle, 0.5f);
+        matchMode = false;
+        botKicking = false;
+        if (matchOutcome > 0)
+        {
+            campaignWins++;
+            if (campaignWins == TicketAtScore && DreamloLeaderboard.Instance != null)
+                DreamloLeaderboard.Instance.BeginRun(CampaignBoard);
+            campaignStage++;
+            if (campaignStage >= campaignOrder.Count)
+            {
+                campaignChampion = true;
+                EndCampaign();
+            }
+        }
+        else EndCampaign();
+        SetState(State.MatchEnd);
+    }
+
+    // fim da campanha (derrota, título ou desistência): guarda o recorde e manda as vitórias para o ranking
+    void EndCampaign()
+    {
+        if (campaignOver) return;
+        campaignOver = true;
+        matchMode = false;
+        botKicking = false;
+        campaignRecord = campaignWins > bestCampaign && campaignWins > 0;
+        if (campaignRecord)
+        {
+            bestCampaign = campaignWins;
+            PlayerPrefs.SetInt("bestScore_" + CampaignBoard, bestCampaign);
+        }
+        if (campaignWins < MinScoreForRanking)
+        {
+            submitStatus = "Vença " + MinScoreForRanking + " jogos ou mais para entrar no ranking.";
+            return;
+        }
+        if (DreamloLeaderboard.Instance == null)
+        {
+            submitStatus = "Placar indisponível (objeto Leaderboard ausente).";
+            return;
+        }
+        submitStatus = "Enviando vitórias...";
+        DreamloLeaderboard.Instance.SubmitScore(playerName, campaignWins, ok =>
+        {
+            submitStatus = ok ? "Vitórias enviadas ao ranking!" : "Falha ao enviar. Verifique a internet.";
+        }, CampaignBoard);
+    }
+
+    // ---------- você defende ----------
+    void KeeperReady()
+    {
+        float t = Time.time;
+        keeperRoot.position = new Vector3(KeeperStart.x, KeeperStart.y + Mathf.Abs(Mathf.Sin(t * 4.4f)) * 0.05f, 0f);
+        keeperRoot.rotation = Quaternion.identity;
+        float w = Mathf.Sin(t * 4.4f) * 6f;
+        SetArms(-70f + w, 70f - w);                      // braços abertos, pronto para pular
+    }
+
+    float DiveProgress()
+    {
+        if (!defDiveSet) return 0f;
+        return Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((Time.time - defDiveAt) / DiveTime));
+    }
+
+    void ApplyKeeperPose(float kp)
+    {
+        Vector2 kpos = Vector2.Lerp(keeperFrom, poseRoot, kp);
+        kpos.y += Mathf.Sin(Mathf.PI * kp) * 0.12f;
+        keeperRoot.position = new Vector3(kpos.x, kpos.y, 0f);
+        keeperRoot.rotation = Quaternion.Euler(0f, 0f, poseLean * kp);
+        SetArms(Mathf.Lerp(-55f, poseArmL, kp), Mathf.Lerp(55f, poseArmR, kp));
+        SetLegs(Mathf.Lerp(0f, poseLegL, kp), Mathf.Lerp(0f, poseLegR, kp));
+        SetArmStretch(Mathf.Lerp(1f, poseArmLExt, kp), Mathf.Lerp(1f, poseArmRExt, kp));
+        SetLegStretch(Mathf.Lerp(1f, poseLegLExt, kp), Mathf.Lerp(1f, poseLegRExt, kp));
+    }
+
+    // um clique (ou toque) escolhe para onde o goleiro pula; depois de escolhido, não muda
+    void HandleDiveInput()
+    {
+        if (defDiveSet || paused) return;
+        if (state == State.DefWait && Time.time - stateStart < 0.2f) return;
+        Pointer ptr = Pointer.current;
+        if (ptr == null || !ptr.press.wasPressedThisFrame) return;
+        if (Time.unscaledTime - unpausedAt < 0.25f) return;
+        Vector2 sp = ptr.position.ReadValue();
+        if (OverSoundButton(sp)) return;
+        Vector2 w = ScreenToWorld(sp);
+        if (w.y < -1.5f) return;
+        float top = GoalCenter.y + GoalH / 2f;
+        defDive = new Vector2(Mathf.Clamp(w.x, -GoalW / 2f, GoalW / 2f), Mathf.Clamp(w.y, GoalLineY + 0.15f, top));
+        defDiveSet = true;
+        defDiveAt = Time.time;
+        keeperFrom = keeperRoot.position;
+        keeperTarget = defDive;
+        PlanKeeper(defDive, true);
+        Play(clipClick, 0.4f);
+    }
+
+    // o adversário bate: times mais fortes erram menos, chutam mais no canto e mais forte
+    void BotKick()
+    {
+        int s = Teams.All[oppTeam].strength;
+        float top = GoalCenter.y + GoalH / 2f;
+        float postX = GoalW / 2f + PostW / 2f, barY = top + PostW / 2f;
+        float sign = Random.value < 0.5f ? -1f : 1f;
+        Vector2 target;
+        if (Random.value < 0.27f - 0.04f * s)                       // erra: 23% (força 1) a 7% (força 5)
+        {
+            if (Random.value < 0.35f)
+            {
+                target = Random.value < 0.3f
+                    ? new Vector2(Random.Range(-GoalW / 2f + 0.6f, GoalW / 2f - 0.6f), barY)
+                    : new Vector2(sign * postX, Random.Range(GoalLineY + 0.5f, top - 0.3f));
+                shotKind = ShotKind.Post;
+            }
+            else
+            {
+                target = Random.value < 0.5f
+                    ? new Vector2(sign * Random.Range(GoalW / 2f + 0.5f, GoalW / 2f + 1.5f), Random.Range(GoalLineY + 0.3f, top + 0.3f))
+                    : new Vector2(Random.Range(-GoalW / 2f + 0.5f, GoalW / 2f - 0.5f), top + Random.Range(0.45f, 1.1f));
+                shotKind = ShotKind.Out;
+            }
+        }
+        else
+        {
+            float ax = Random.value < 0.30f + 0.10f * s ? Random.Range(0.6f, 0.95f) : Random.Range(0f, 0.6f);
+            target = new Vector2(sign * ax * (GoalW / 2f - 0.25f), Random.Range(GoalLineY + 0.3f, top - 0.3f));
+            shotKind = ShotKind.Goal;
+        }
+        shotTarget = target;
+        shotOnTarget = shotKind == ShotKind.Goal;
+        shotSaved = false;
+        bounceDone = false;
+        botKicking = true;
+        curFlight = 0.95f - 0.06f * s;                               // 0.89 s (força 1) a 0.65 s (força 5)
+        shotT = 0f;
+        if (!defDiveSet) keeperFrom = keeperRoot.position;
+        ballGround = new Vector2(BallStart.x, BallStart.y - 0.3f);
+        trailTimer = 0f;
+        Play(clipKick, 0.9f);
+        SetState(State.Shooting);
+    }
+
+    // a bola chegou: a mão do goleiro estava perto o bastante?
+    bool PlayerKeeperSaves()
+    {
+        Vector2 still = new Vector2(KeeperStart.x, KeeperStart.y + 0.45f);   // o que o goleiro parado alcança
+        if (!defDiveSet)
+        {
+            poseRoot = keeperRoot.position;
+            return Vector2.Distance(still, shotTarget) <= 0.85f;
+        }
+        Vector2 hand = Vector2.Lerp(still, defDive, DiveProgress());
+        return Vector2.Distance(hand, shotTarget) <= SaveRadius;
+    }
+
+    // na campanha o goleiro adversário tem a esperteza do time dele (força 1 a 5), sem crescer a cada gol
+    float GuessChance()
+    {
+        if (matchMode && oppTeam >= 0) return 0.18f + 0.07f * Teams.All[oppTeam].strength;
+        return Mathf.Min(baseGuessChance + guessPerGoal * score, maxGuessChance);
+    }
+    float Reach()
+    {
+        if (matchMode) return baseReach;
+        return Mathf.Min(baseReach + reachPerGoal * score, maxReach);
+    }
 
     static int ZoneOf(float x)
     {
@@ -688,6 +1103,8 @@ public class PenaltyGame : MonoBehaviour
         shotSaved = shotOnTarget && Vector2.Distance(entry, keeperTarget) < Reach();
         PlanKeeper(shotSaved ? entry : keeperTarget, shotSaved);
 
+        botKicking = false;
+        curFlight = flightTime;
         shotT = 0f;
         keeperFrom = keeperRoot.position;
         ballGround = new Vector2(BallStart.x, BallStart.y - 0.3f);
@@ -776,11 +1193,25 @@ public class PenaltyGame : MonoBehaviour
             ballVel = new Vector2(side * Random.Range(2.5f, 4.5f), Random.Range(2f, 4f));
             ballGravity = 12f;
         }
+        else if (botKicking)
+        {
+            // gol do adversário: a rede balança, mas sem festa
+            resultText = "GOL DELES";
+            resultKind = 0;
+            Play(clipGoal, 0.35f);
+            shake = 0.08f;
+            netPulse = 1f;
+            ballVel = Vector2.zero;
+            SpawnRing(shotTarget, new Color(1f, 0.5f, 0.4f, 0.8f), 2.2f, 0.45f);
+        }
         else
         {
-            score++;
-            if (score == TicketAtScore && DreamloLeaderboard.Instance != null)
-                DreamloLeaderboard.Instance.BeginRun();     // só quem chega ao 2º gol pede o bilhete ao servidor
+            if (!matchMode)
+            {
+                score++;
+                if (score == TicketAtScore && DreamloLeaderboard.Instance != null)
+                    DreamloLeaderboard.Instance.BeginRun(LevelBoards[level]);   // só quem chega ao 2º gol pede o bilhete ao servidor
+            }
             resultText = "GOOOL!";
             resultKind = 0;
             Play(clipGoal, 0.7f);
@@ -793,6 +1224,14 @@ public class PenaltyGame : MonoBehaviour
             Confetti(shotTarget, 36, 5f);
             ConfettiRain(50);
         }
+        if (matchMode)
+        {
+            if (botKicking) kicksTheirs.Add(resultKind == 0);
+            else kicksMine.Add(resultKind == 0);
+            matchOutcome = MatchCheck();
+            bannerSub = MatchSubtitle();
+        }
+        else RegisterShot(resultKind == 0);
         SetState(State.Result);
     }
 
@@ -963,10 +1402,23 @@ public class PenaltyGame : MonoBehaviour
                 break;
             }
 
+            case State.DefWait:
+            {
+                // o adversário vai bater: você pode escolher o canto antes do chute (ou esperar e reagir)
+                HideReticle();
+                HandleDiveInput();
+                if (defDiveSet) ApplyKeeperPose(DiveProgress());
+                else KeeperReady();
+                ball.transform.localScale = new Vector3(BallSize, BallSize, 1f);
+                if (Time.time >= defKickAt) BotKick();
+                break;
+            }
+
             case State.Shooting:
             {
                 HideReticle();
-                shotT += dt / flightTime;
+                if (botKicking) HandleDiveInput();               // dá para pular enquanto a bola vem
+                shotT += dt / Mathf.Max(0.05f, curFlight);
                 float t = Mathf.Clamp01(shotT);
                 float ease = 1f - (1f - t) * (1f - t);
                 Vector2 bp;
@@ -1011,17 +1463,18 @@ public class PenaltyGame : MonoBehaviour
                 }
 
                 // goleiro defende sem sair do gol: desliza na linha, salta um pouco e estica a mão (bola alta/média) ou o pé (bola baixa)
-                float kp = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(shotT * 1.15f));
-                Vector2 kpos = Vector2.Lerp(keeperFrom, poseRoot, kp);
-                kpos.y += Mathf.Sin(Mathf.PI * kp) * 0.12f;
-                keeperRoot.position = new Vector3(kpos.x, kpos.y, 0f);
-                keeperRoot.rotation = Quaternion.Euler(0f, 0f, poseLean * kp);
-                SetArms(Mathf.Lerp(-55f, poseArmL, kp), Mathf.Lerp(55f, poseArmR, kp));
-                SetLegs(Mathf.Lerp(0f, poseLegL, kp), Mathf.Lerp(0f, poseLegR, kp));
-                SetArmStretch(Mathf.Lerp(1f, poseArmLExt, kp), Mathf.Lerp(1f, poseArmRExt, kp));
-                SetLegStretch(Mathf.Lerp(1f, poseLegLExt, kp), Mathf.Lerp(1f, poseLegRExt, kp));
+                if (botKicking)
+                {
+                    if (defDiveSet) ApplyKeeperPose(DiveProgress());   // você controla o goleiro
+                    else KeeperReady();
+                }
+                else ApplyKeeperPose(Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(shotT * 1.15f)));
 
-                if (shotT >= 1f) BeginResult();
+                if (shotT >= 1f)
+                {
+                    if (botKicking) shotSaved = shotOnTarget && PlayerKeeperSaves();
+                    BeginResult();
+                }
                 break;
             }
 
@@ -1052,10 +1505,24 @@ public class PenaltyGame : MonoBehaviour
                     }
                 }
 
-                if (rt > (resultKind == 0 ? 1.15f : 1.0f))
+                // erro que não encerra (Fácil/Médio) fica um pouco mais na tela, para dar tempo de ler o aviso
+                float hold = resultKind == 0 ? 1.15f : (gameLostNow ? 1.0f : 1.4f);
+                if (matchMode) hold = matchOutcome != 0 ? 1.6f : 1.35f;
+                if (rt > hold)
                 {
-                    if (resultKind == 0) { ResetRound(); SetState(State.Aiming); }
-                    else EndGame();
+                    if (matchMode)
+                    {
+                        if (matchOutcome != 0) EndMatch();
+                        else NextKick();
+                    }
+                    else if (gameLostNow) EndGame();
+                    else
+                    {
+                        if (seriesWonNow) seriesShots.Clear();   // série vencida: começa outra
+                        seriesWonNow = false;
+                        ResetRound();
+                        SetState(State.Aiming);
+                    }
                 }
                 break;
             }
@@ -1296,6 +1763,15 @@ public class PenaltyGame : MonoBehaviour
         btnGray = MakeButton(new Color(0.62f, 0.66f, 0.74f), new Color(0.33f, 0.37f, 0.46f), 30);
         btnSound = MakeButton(new Color(0.62f, 0.66f, 0.74f), new Color(0.33f, 0.37f, 0.46f), 20);
         btnOrange = MakeButton(new Color(1f, 0.74f, 0.26f), new Color(0.86f, 0.46f, 0.08f), 30);
+        btnLvlOff = MakeButton(new Color(0.42f, 0.46f, 0.56f), new Color(0.22f, 0.25f, 0.33f), 24);
+        btnLvlOn = new[]
+        {
+            MakeButton(new Color(0.34f, 0.84f, 0.38f), new Color(0.13f, 0.58f, 0.24f), 24),   // Fácil
+            MakeButton(new Color(1f, 0.74f, 0.26f), new Color(0.86f, 0.46f, 0.08f), 24),      // Médio
+            MakeButton(new Color(1f, 0.44f, 0.36f), new Color(0.74f, 0.16f, 0.13f), 24),      // Difícil
+            MakeButton(new Color(0.70f, 0.52f, 1f), new Color(0.42f, 0.24f, 0.80f), 24)       // Campanha
+        };
+        btnPurple = MakeButton(new Color(0.70f, 0.52f, 1f), new Color(0.42f, 0.24f, 0.80f), 30);
 
         var glow = ProceduralArt.RoundedRect(64, 64, 24f, Color.white, Color.white);
         glowStyle = new GUIStyle(GUI.skin.box) { border = new RectOffset(24, 24, 24, 24) };
@@ -1450,17 +1926,31 @@ public class PenaltyGame : MonoBehaviour
             case State.Aiming:
             case State.Shooting:
             case State.Result:
-                DrawHud();
+            case State.DefWait:
+            {
+                if (matchMode) DrawMatchHud(W, narrow);
+                else DrawHud(narrow);
                 if (state == State.Result) DrawBanner(W, H, narrow);
-                if (state == State.Aiming && score == 0)
+                string hint = null;
+                if (!matchMode && state == State.Aiming && score == 0)
+                    hint = TouchLike() ? "Arraste para mirar e solte para chutar" : "Clique no gol para chutar";
+                else if (matchMode && state == State.Aiming)
+                    hint = TouchLike() ? "Sua cobrança: arraste e solte" : "Sua cobrança: clique no gol";
+                else if (matchMode && (state == State.DefWait || (state == State.Shooting && botKicking)) && !defDiveSet)
+                    hint = TouchLike() ? "DEFENDA! Toque onde o goleiro vai pular" : "DEFENDA! Clique onde o goleiro vai pular";
+                if (hint != null)
                 {
-                    float hw = Mathf.Min(560f, W - 24f);
+                    float hw = Mathf.Min(600f, W - 24f);
                     Rect hr = new Rect(W / 2f - hw / 2f, H - 170f, hw, 56f);   // acima da bola
                     GUI.Box(hr, GUIContent.none, pillStyle);
-                    DrawText(hr, TouchLike() ? "Arraste para mirar e solte para chutar" : "Clique no gol para chutar", narrow ? 21 : 27, Color.white, TextAnchor.MiddleCenter, 0);
+                    DrawText(hr, hint, narrow ? 21 : 27, botKicking ? new Color(1f, 0.86f, 0.4f) : Color.white, TextAnchor.MiddleCenter, 0);
                 }
                 break;
+            }
 
+            case State.TeamSelect: DrawTeamSelect(W, H, narrow); break;
+            case State.MatchIntro: DrawMatchIntro(W, H, narrow); break;
+            case State.MatchEnd: DrawMatchEnd(W, H, narrow); break;
             case State.Menu: DrawMenu(W, H, narrow); break;
             case State.GameOver: DrawGameOver(W, H, narrow); break;
             case State.Ranking: DrawRanking(W, H, narrow); break;
@@ -1471,12 +1961,36 @@ public class PenaltyGame : MonoBehaviour
         DrawSoundButton(W);
     }
 
-    void DrawHud()
+    void DrawHud(bool narrow)
     {
         GUI.Box(new Rect(16f, 12f, 250f, 84f), GUIContent.none, pillStyle);
         if (ballTex != null) GUI.DrawTexture(new Rect(28f, 26f, 52f, 52f), ballTex);
         DrawText(new Rect(90f, 16f, 170f, 50f), "Gols: " + score, 38, Color.white, TextAnchor.MiddleLeft, 1);
         DrawText(new Rect(90f, 58f, 170f, 30f), "Recorde: " + Mathf.Max(best, score), 21, Gold, TextAnchor.MiddleLeft, 1);
+
+        // nível e chutes da série atual (verde = gol, vermelho = erro, vazio = ainda não chutou)
+        float ly = narrow ? 126f : 102f;                 // em tela estreita, fica abaixo do botão PAUSAR
+        Rect lp = new Rect(16f, ly, 250f, 42f);
+        GUI.Box(lp, GUIContent.none, pillStyle);
+        int n = SeriesLen();
+        if (n == 1)
+        {
+            DrawText(new Rect(lp.x + 14f, ly, lp.width - 28f, 42f), "DIFÍCIL: errou, acabou", 19, LevelColors[level], TextAnchor.MiddleLeft, 1);
+            return;
+        }
+        DrawText(new Rect(lp.x + 14f, ly, 92f, 42f), LevelNames[level], 20, LevelColors[level], TextAnchor.MiddleLeft, 1);
+        float d = 20f, gap = 5f;
+        float x0 = lp.xMax - 14f - n * d - (n - 1) * gap;
+        for (int i = 0; i < n; i++)
+        {
+            Vector2 c = new Vector2(x0 + d / 2f + i * (d + gap), ly + 21f);
+            if (i < seriesShots.Count)
+            {
+                FillDisc(c, d + 4f, new Color(0.02f, 0.04f, 0.10f, 0.8f));
+                FillDisc(c, d, seriesShots[i] ? new Color(0.35f, 0.92f, 0.42f) : new Color(1f, 0.36f, 0.30f));
+            }
+            else DrawRingAt(c, d, new Color(1f, 1f, 1f, 0.55f));
+        }
     }
 
     void DrawBanner(float W, float H, bool narrow)
@@ -1488,6 +2002,7 @@ public class PenaltyGame : MonoBehaviour
         Color fill = resultKind == 0 ? Gold
                    : (resultKind == 1 ? new Color(0.65f, 0.88f, 1f)
                    : (resultKind == 3 ? new Color(1f, 0.82f, 0.40f) : new Color(1f, 0.55f, 0.30f)));
+        if (botKicking) fill = resultKind == 0 ? new Color(1f, 0.45f, 0.38f) : Gold;   // quando você defende, o gol deles é ruim
 
         Matrix4x4 old = GUI.matrix;
         float cy = H * 0.34f;
@@ -1495,6 +2010,13 @@ public class PenaltyGame : MonoBehaviour
         DrawBigText(new Rect(0f, cy - 70f, W, 140f), resultText, narrow ? 46 : 64, narrow ? 80f / 46f : 116f / 64f,
                     fill, Outline, (W - 24f) / 1.25f);   // folga para o "pulo" do texto
         GUI.matrix = old;
+
+        // Fácil/Médio: como está a série (quanto falta, quantos erros ainda cabem)
+        if (!string.IsNullOrEmpty(bannerSub))
+        {
+            float a = Mathf.Clamp01((t - 0.15f) / 0.2f);
+            DrawText(new Rect(0f, cy + 66f, W, 40f), bannerSub, narrow ? 22 : 28, new Color(1f, 1f, 1f, a), TextAnchor.MiddleCenter, 2);
+        }
     }
 
     // Texto grande com contorno. No IMGUI, textos muito grandes ignoram a cor do estilo e saem brancos,
@@ -1533,7 +2055,7 @@ public class PenaltyGame : MonoBehaviour
     // =========================================================
     bool IsPlaying()
     {
-        return state == State.Aiming || state == State.Shooting || state == State.Result;
+        return state == State.Aiming || state == State.Shooting || state == State.Result || state == State.DefWait;
     }
 
     void SetPaused(bool p)
@@ -1551,6 +2073,10 @@ public class PenaltyGame : MonoBehaviour
     void ExitToMenu()
     {
         SetPaused(false);
+        if (matchMode && !campaignOver) EndCampaign();   // sair no meio do jogo encerra a campanha (vitórias até aqui valem)
+        matchMode = false;
+        botKicking = false;
+        SetKeeperKitOf(-1);
         ResetRound();
         SetState(State.Menu);
     }
@@ -1613,7 +2139,8 @@ public class PenaltyGame : MonoBehaviour
         float bw = Mathf.Min(360f, cw - 60f);
         if (Button(new Rect(W / 2f - bw / 2f, 300f, bw, 84f), "CONTINUAR", btnGreen)) SetPaused(false);
         if (Button(new Rect(W / 2f - bw / 2f, 404f, bw, 64f), "SAIR PARA O MENU", btnGray)) ExitToMenu();
-        DrawText(new Rect(0f, 490f, W, 30f), "Sair não envia a pontuação desta partida.", narrow ? 17 : 20, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
+        DrawText(new Rect(0f, 490f, W, 30f), matchMode ? "Sair encerra a campanha (as vitórias até aqui contam)." : "Sair não envia a pontuação desta partida.",
+                 narrow ? 17 : 20, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
         if (!TouchLike())
             DrawText(new Rect(0f, 522f, W, 28f), "Dica: a tecla P ou Esc pausa e continua.", narrow ? 17 : 20, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
     }
@@ -1775,7 +2302,7 @@ public class PenaltyGame : MonoBehaviour
                 ? "Toque na tela e arraste: a mira aparece acima do dedo. Solte para chutar (soltar lá embaixo cancela). Os cantos são os pontos mais difíceis para o goleiro."
                 : "Mova o mouse para ver a mira e clique no ponto do gol onde quer chutar. Os cantos são os pontos mais difíceis para o goleiro.";
         else if (tutPage == 1)
-            body = "Chute na grama, na frente do gol: a bola quica e entra rasteira, igual a um chute baixo. Bateu na trave ou foi para fora? Errou, e a sequência acaba.";
+            body = "Chute na grama, na frente do gol: a bola quica e entra rasteira, igual a um chute baixo. Trave, fora ou defesa contam como erro. Quantos erros cabem depende do nível.";
         else
             body = "O goleiro anda de um lado para o outro. O lado onde ele está é mais perigoso para chutar; o lado oposto fica mais livre. A cada gol ele fica mais esperto.";
         DrawWrapped(new Rect(cx + 26f, ay + ah + 16f, cw - 52f, 200f), body, narrow ? 19 : 23, Color.white);
@@ -1810,24 +2337,37 @@ public class PenaltyGame : MonoBehaviour
         float cw = Mathf.Min(540f, W - 24f);
         float cx = W / 2f - cw / 2f;
         textMaxW = cw - 24f;
-        GUI.Box(new Rect(cx, 72f, cw, 620f), GUIContent.none, cardStyle);
+        GUI.Box(new Rect(cx, 62f, cw, 644f), GUIContent.none, cardStyle);
 
-        DrawBigText(new Rect(0f, 88f, W, 96f), "PÊNALTIS", 42, (narrow ? 62f : 84f) / 42f, Gold, Outline);
-        DrawText(new Rect(0f, 190f, W, 34f), "Faça a maior sequência de gols!", narrow ? 20 : 24, Color.white, TextAnchor.MiddleCenter, 1);
-        DrawText(new Rect(0f, 244f, W, 32f), "Seu nome:", 24, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
+        DrawBigText(new Rect(0f, 70f, W, 90f), "PÊNALTIS", 42, (narrow ? 58f : 80f) / 42f, Gold, Outline);
+        DrawText(new Rect(0f, 160f, W, 30f), "Marque o máximo de gols!", narrow ? 19 : 23, Color.white, TextAnchor.MiddleCenter, 1);
+        DrawText(new Rect(0f, 196f, W, 28f), "Seu nome:", 22, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
 
-        float bw = Mathf.Min(380f, cw - 60f);
-        playerName = GUI.TextField(new Rect(W / 2f - bw / 2f, 282f, bw, 58f), playerName ?? "", 12, fieldStyle);
-        if (Button(new Rect(W / 2f - bw / 2f, 372f, bw, 80f), "JOGAR", btnGreen)) StartGame();
-        if (Button(new Rect(W / 2f - bw / 2f, 468f, bw, 66f), "RANKING", btnBlue))
+        float bw = Mathf.Min(400f, cw - 50f);
+        float bx = W / 2f - bw / 2f;
+        playerName = GUI.TextField(new Rect(bx, 226f, bw, 54f), playerName ?? "", 12, fieldStyle);
+
+        // nível: três botões, o escolhido fica colorido
+        float lgap = 8f, lw = (bw - 2f * lgap) / 3f;
+        for (int i = 0; i < 3; i++)
+        {
+            Rect lr = new Rect(bx + i * (lw + lgap), 294f, lw, 50f);
+            if (Button(lr, LevelNames[i], i == level ? btnLvlOn[i] : btnLvlOff) && i != level) SetLevel(i);
+        }
+        DrawText(new Rect(0f, 348f, W, 28f), LevelRules[level], narrow ? 18 : 21, LevelColors[level], TextAnchor.MiddleCenter, 1);
+
+        if (Button(new Rect(bx, 386f, bw, 70f), "JOGAR", btnGreen)) StartGame();
+        if (Button(new Rect(bx, 466f, bw, 60f), "CAMPANHA (TIMES)", btnPurple)) SetState(State.TeamSelect);
+
+        float hb = (bw - 10f) / 2f;
+        if (Button(new Rect(bx, 538f, hb, 56f), "RANKING", btnBlue))
         {
             rankingReturn = State.Menu;
-            LoadRanking();
-            SetState(State.Ranking);
+            OpenRanking(level);
         }
 
         int fs = narrow ? 18 : 22;
-        Rect tutR = new Rect(W / 2f - bw / 2f, 548f, bw, 54f);
+        Rect tutR = new Rect(bx + hb + 10f, 538f, hb, 56f);
         if (!tutSeen)
         {
             // até abrir o tutorial pela primeira vez, a caixa pisca de leve
@@ -1844,9 +2384,9 @@ public class PenaltyGame : MonoBehaviour
             PlayerPrefs.SetInt("tutSeen", 1);
             SetState(State.Tutorial);
         }
-        DrawText(new Rect(0f, 610f, W, 28f), "O goleiro fica mais esperto a cada gol!", fs, new Color(1f, 0.78f, 0.45f), TextAnchor.MiddleCenter, 1);
+        DrawText(new Rect(0f, 608f, W, 28f), "O goleiro fica mais esperto a cada gol!", fs, new Color(1f, 0.78f, 0.45f), TextAnchor.MiddleCenter, 1);
         if (best > 0)
-            DrawText(new Rect(0f, 646f, W, 30f), "Seu recorde: " + best, fs + 2, Gold, TextAnchor.MiddleCenter, 1);
+            DrawText(new Rect(0f, 646f, W, 30f), "Seu recorde no " + LevelTitles[level] + ": " + best, fs + 2, Gold, TextAnchor.MiddleCenter, 1);
     }
 
     void DrawGameOver(float W, float H, bool narrow)
@@ -1858,7 +2398,8 @@ public class PenaltyGame : MonoBehaviour
         GUI.Box(new Rect(cx, 72f, cw, 620f), GUIContent.none, cardStyle);
 
         DrawBigText(new Rect(0f, 88f, W, 86f), "FIM DE JOGO", 42, (narrow ? 48f : 70f) / 42f, new Color(1f, 0.45f, 0.35f), Outline);
-        DrawText(new Rect(0f, 186f, W, 30f), "Sua sequência", 24, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
+        DrawText(new Rect(0f, 186f, W, 30f), level == LvDificil ? "Sua sequência no Difícil" : "Seus gols no " + LevelTitles[level],
+                 24, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
         DrawBigText(new Rect(0f, 212f, W, 110f), score.ToString(), 56, 100f / 56f, Gold, Outline);
         DrawText(new Rect(0f, 318f, W, 32f), score == 1 ? "gol" : "gols", 26, Color.white, TextAnchor.MiddleCenter, 1);
         if (isRecord)
@@ -1873,8 +2414,7 @@ public class PenaltyGame : MonoBehaviour
         if (Button(new Rect(W / 2f - bw / 2f, 530f, bw, 60f), "RANKING", btnBlue))
         {
             rankingReturn = State.GameOver;
-            LoadRanking();
-            SetState(State.Ranking);
+            OpenRanking(level);
         }
         if (Button(new Rect(W / 2f - bw / 2f, 600f, bw, 56f), "MENU", btnGray)) SetState(State.Menu);
     }
@@ -1887,19 +2427,29 @@ public class PenaltyGame : MonoBehaviour
         textMaxW = cw - 24f;
         GUI.Box(new Rect(cx, 70f, cw, 640f), GUIContent.none, cardStyle);
 
-        DrawBigText(new Rect(0f, 78f, W, 64f), "RANKING GLOBAL", 36, (narrow ? 40f : 52f) / 36f, Gold, Outline);
+        DrawBigText(new Rect(0f, 76f, W, 60f), "RANKING GLOBAL", 36, (narrow ? 40f : 52f) / 36f, Gold, Outline);
 
-        float y = 150f;
+        // uma aba por nível e uma para a campanha (vitórias)
+        int tabs = RankTabNames.Length;
+        float tbw = Mathf.Min(560f, cw - 30f), tgap = 6f, tw = (tbw - (tabs - 1) * tgap) / tabs;
+        float tx = W / 2f - tbw / 2f;
+        for (int i = 0; i < tabs; i++)
+        {
+            Rect tr = new Rect(tx + i * (tw + tgap), 142f, tw, 44f);
+            if (Button(tr, RankTabNames[i], i == rankingLevel ? btnLvlOn[i] : btnLvlOff) && i != rankingLevel) OpenRanking(i);
+        }
+
+        float y = 196f;
         if (rankingLoading) DrawText(new Rect(0f, y, W, 50f), "Carregando...", 26, Color.white, TextAnchor.MiddleCenter, 1);
-        else if (ranking.Count == 0) DrawText(new Rect(0f, y, W, 50f), "Ainda não há pontuações.", 26, Color.white, TextAnchor.MiddleCenter, 1);
+        else if (ranking.Count == 0) DrawText(new Rect(0f, y, W, 50f), "Ainda não há pontuações neste nível.", 24, Color.white, TextAnchor.MiddleCenter, 1);
         else
         {
-            int fs = narrow ? 22 : 26;
+            int fs = narrow ? 20 : 24;
             for (int i = 0; i < ranking.Count; i++)
             {
                 var e = ranking[i];
                 bool me = e.name == playerName;
-                Rect rr = new Rect(cx + 10f, y, cw - 20f, 40f);
+                Rect rr = new Rect(cx + 10f, y, cw - 20f, 36f);
                 GUI.Box(rr, GUIContent.none, me ? rowMeStyle : rowStyle);
 
                 Color rankColor = Color.white;
@@ -1909,14 +2459,245 @@ public class PenaltyGame : MonoBehaviour
 
                 float x0 = rr.x + 12f;
                 float rankW = narrow ? 52f : 70f, scoreW = narrow ? 64f : 110f;
-                DrawText(new Rect(x0, y, rankW, 40f), e.rank + "º", fs, rankColor, TextAnchor.MiddleLeft, 1);
-                DrawText(new Rect(x0 + rankW + 4f, y, rr.width - 24f - rankW - 4f - scoreW, 40f), e.name, fs, me ? Gold : Color.white, TextAnchor.MiddleLeft, 1);
-                DrawText(new Rect(rr.xMax - 12f - scoreW, y, scoreW, 40f), e.score.ToString(), fs + 2, me ? Gold : Color.white, TextAnchor.MiddleRight, 1);
-                y += 44f;
+                DrawText(new Rect(x0, y, rankW, 36f), e.rank + "º", fs, rankColor, TextAnchor.MiddleLeft, 1);
+                DrawText(new Rect(x0 + rankW + 4f, y, rr.width - 24f - rankW - 4f - scoreW, 36f), e.name, fs, me ? Gold : Color.white, TextAnchor.MiddleLeft, 1);
+                DrawText(new Rect(rr.xMax - 12f - scoreW, y, scoreW, 36f), e.score.ToString(), fs + 2, me ? Gold : Color.white, TextAnchor.MiddleRight, 1);
+                y += 40f;
             }
         }
 
         float bw = Mathf.Min(300f, cw - 40f);
         if (Button(new Rect(W / 2f - bw / 2f, 636f, bw, 60f), "VOLTAR", btnGray)) SetState(rankingReturn);
+    }
+    // =========================================================
+    // Telas da campanha (v3 fase 3)
+    // =========================================================
+    bool campaignQuit;                                   // o jogador encerrou a campanha por conta própria
+
+    // escudo genérico (cores do time) com a sigla por cima
+    void DrawShield(int team, Rect r)
+    {
+        if (team < 0) return;
+        var tex = Teams.Shield(team);
+        if (tex != null) GUI.DrawTexture(r, tex);
+        float old = textMaxW;
+        textMaxW = 0f;
+        DrawText(new Rect(r.x - 4f, r.y + r.height * 0.18f, r.width + 8f, r.height * 0.5f), Teams.All[team].tag,
+                 Mathf.Max(10, Mathf.RoundToInt(r.height * 0.27f)), Color.white, TextAnchor.MiddleCenter, 2);
+        textMaxW = old;
+    }
+
+    // força de 1 a 5 em bolinhas
+    void DrawStrength(Vector2 center, int s)
+    {
+        float d = 18f, gap = 7f, x0 = center.x - (5f * d + 4f * gap) / 2f;
+        for (int i = 0; i < 5; i++)
+        {
+            Vector2 c = new Vector2(x0 + d / 2f + i * (d + gap), center.y);
+            if (i < s) FillDisc(c, d, Gold);
+            else DrawRingAt(c, d, new Color(1f, 1f, 1f, 0.5f));
+        }
+    }
+
+    void DrawKickDots(List<bool> kicks, float x, float y, float d, float gap)
+    {
+        for (int i = 0; i < 5; i++)
+        {
+            Vector2 c = new Vector2(x + d / 2f + i * (d + gap), y);
+            if (i < kicks.Count)
+            {
+                FillDisc(c, d + 4f, new Color(0.02f, 0.04f, 0.10f, 0.8f));
+                FillDisc(c, d, kicks[i] ? new Color(0.35f, 0.92f, 0.42f) : new Color(1f, 0.36f, 0.30f));
+            }
+            else DrawRingAt(c, d, new Color(1f, 1f, 1f, 0.55f));
+        }
+    }
+
+    // placar da disputa no alto da tela
+    void DrawMatchHud(float W, bool narrow)
+    {
+        if (myTeam < 0 || oppTeam < 0) return;
+        float pw = Mathf.Min(470f, W - 24f), ph = 98f;
+        float py = narrow ? 128f : 8f;
+        Rect p = new Rect(W / 2f - pw / 2f, py, pw, ph);
+        GUI.Box(p, GUIContent.none, pillStyle);
+        float sh = 52f, sw = sh * 0.86f;
+        DrawShield(myTeam, new Rect(p.x + 12f, p.y + 6f, sw, sh));
+        DrawShield(oppTeam, new Rect(p.xMax - 12f - sw, p.y + 6f, sw, sh));
+        float mid = p.center.x;
+        DrawText(new Rect(p.x + 16f + sw, p.y + 6f, mid - 56f - (p.x + 16f + sw), 52f), Teams.All[myTeam].tag, 24, Color.white, TextAnchor.MiddleLeft, 1);
+        DrawText(new Rect(mid + 56f, p.y + 6f, p.xMax - 16f - sw - (mid + 56f), 52f), Teams.All[oppTeam].tag, 24, Color.white, TextAnchor.MiddleRight, 1);
+        DrawText(new Rect(mid - 60f, p.y + 4f, 120f, 56f), Goals(kicksMine) + " x " + Goals(kicksTheirs), 38, Gold, TextAnchor.MiddleCenter, 2);
+
+        float d = 16f, gap = 6f, y = p.y + 76f, dotsW = 5f * d + 4f * gap;
+        DrawKickDots(kicksMine, p.x + 14f, y, d, gap);
+        DrawKickDots(kicksTheirs, p.xMax - 14f - dotsW, y, d, gap);
+        bool sudden = kicksMine.Count > 5 || kicksTheirs.Count > 5 || (kicksMine.Count == 5 && kicksTheirs.Count == 5);
+        if (sudden && pw > 400f)
+            DrawText(new Rect(mid - 80f, y - 13f, 160f, 26f), "MORTE SÚBITA", 16, new Color(1f, 0.62f, 0.42f), TextAnchor.MiddleCenter, 1);
+    }
+
+    void DrawTeamSelect(float W, float H, bool narrow)
+    {
+        DrawDim(W, H, 0.55f);
+        float cw = Mathf.Min(760f, W - 16f);
+        float cx = W / 2f - cw / 2f;
+        textMaxW = cw - 24f;
+        GUI.Box(new Rect(cx, 26f, cw, 682f), GUIContent.none, cardStyle);
+        DrawBigText(new Rect(0f, 32f, W, 58f), "ESCOLHA SEU TIME", 34, (narrow ? 32f : 44f) / 34f, Gold, Outline);
+
+        int n = Teams.All.Length;
+        int cols = narrow ? 4 : 6;
+        int rows = (n + cols - 1) / cols;
+        float gx = cx + 12f, gw = cw - 24f, cellW = gw / cols, cellH = narrow ? 86f : 100f, gy = 94f;
+        textMaxW = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            int r = i / cols, c = i % cols;
+            Rect cell = new Rect(gx + c * cellW + 3f, gy + r * cellH + 3f, cellW - 6f, cellH - 6f);
+            bool sel = i == pickTeam;
+            GUI.Box(cell, GUIContent.none, sel ? rowMeStyle : rowStyle);
+            float shh = cellH - 36f, shw = shh * 0.86f;
+            DrawShield(i, new Rect(cell.center.x - shw / 2f, cell.y + 4f, shw, shh));
+            DrawText(new Rect(cell.x + 2f, cell.yMax - 28f, cell.width - 4f, 26f), Teams.All[i].name, narrow ? 13 : 16,
+                     sel ? Gold : Color.white, TextAnchor.MiddleCenter, 1);
+            if (GUI.Button(cell, GUIContent.none, GUIStyle.none)) { pickTeam = i; Play(clipClick, 0.6f); }
+        }
+        textMaxW = cw - 24f;
+
+        float by = gy + rows * cellH + 6f;
+        if (!narrow)
+            DrawText(new Rect(0f, by, W, 26f), "Série A 2027 + extras. Escudos genéricos: cores e sigla do time.", 17, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
+        float bw = Mathf.Min(300f, (cw - 50f) / 2f);
+        float yb = Mathf.Min(narrow ? by + 4f : by + 40f, 640f);
+        if (Button(new Rect(W / 2f - bw - 6f, yb, bw, 60f), "VOLTAR", btnGray)) SetState(State.Menu);
+        bool old = GUI.enabled;
+        GUI.enabled = pickTeam >= 0;
+        if (Button(new Rect(W / 2f + 6f, yb, bw, 60f), "COMEÇAR", btnGreen)) StartCampaign();
+        GUI.enabled = old;
+    }
+
+    void DrawMatchIntro(float W, float H, bool narrow)
+    {
+        if (myTeam < 0 || oppTeam < 0) { SetState(State.Menu); return; }
+        DrawDim(W, H, 0.5f);
+        float cw = Mathf.Min(600f, W - 24f);
+        float cx = W / 2f - cw / 2f;
+        textMaxW = cw - 24f;
+        GUI.Box(new Rect(cx, 56f, cw, 650f), GUIContent.none, cardStyle);
+        var me = Teams.All[myTeam];
+        var op = Teams.All[oppTeam];
+
+        DrawBigText(new Rect(0f, 64f, W, 60f), "JOGO " + (campaignStage + 1) + " DE " + campaignOrder.Count, 34, (narrow ? 36f : 46f) / 34f, Gold, Outline);
+        if (Teams.AreRivals(myTeam, oppTeam))
+        {
+            float pulse = 0.75f + 0.25f * Mathf.Sin(Time.time * 6f);
+            DrawText(new Rect(0f, 126f, W, 34f), "CLÁSSICO!", 28, new Color(1f, 0.55f * pulse + 0.2f, 0.25f), TextAnchor.MiddleCenter, 2);
+        }
+
+        float sw = narrow ? 92f : 118f, shh = sw / 0.86f, gapX = narrow ? 30f : 64f, sy = 166f;
+        Rect ls = new Rect(W / 2f - gapX - sw, sy, sw, shh);
+        Rect rs = new Rect(W / 2f + gapX, sy, sw, shh);
+        DrawShield(myTeam, ls);
+        DrawShield(oppTeam, rs);
+        DrawBigText(new Rect(0f, sy + shh / 2f - 30f, W, 60f), "X", 34, 1.2f, Color.white, Outline);
+        DrawText(new Rect(ls.center.x - 120f, ls.yMax + 4f, 240f, 30f), me.name, narrow ? 17 : 22, Color.white, TextAnchor.MiddleCenter, 1);
+        DrawText(new Rect(rs.center.x - 120f, rs.yMax + 4f, 240f, 30f), op.name, narrow ? 17 : 22, Color.white, TextAnchor.MiddleCenter, 1);
+
+        float fy = sy + shh + 44f;
+        DrawText(new Rect(0f, fy, W, 28f), "Força do adversário", narrow ? 17 : 20, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
+        DrawStrength(new Vector2(W / 2f, fy + 40f), op.strength);
+        DrawText(new Rect(0f, fy + 60f, W, 30f), "Vitórias na campanha: " + campaignWins + (bestCampaign > 0 ? "   (recorde: " + bestCampaign + ")" : ""),
+                 narrow ? 17 : 21, Gold, TextAnchor.MiddleCenter, 1);
+        DrawWrapped(new Rect(cx + 24f, fy + 96f, cw - 48f, 80f),
+                    "5 cobranças para cada lado; empatou, morte súbita. Quando eles batem, " + (TouchLike() ? "toque" : "clique") + " onde o seu goleiro vai pular.",
+                    narrow ? 16 : 19, Color.white);
+
+        float bw = Mathf.Min(380f, cw - 60f);
+        if (Button(new Rect(W / 2f - bw / 2f, 566f, bw, 70f), "COMEÇAR JOGO", btnGreen)) StartMatch();
+        if (campaignWins == 0)
+        {
+            if (Button(new Rect(W / 2f - bw / 2f, 646f, bw, 50f), "TROCAR DE TIME", btnGray)) SetState(State.TeamSelect);
+        }
+        else if (Button(new Rect(W / 2f - bw / 2f, 646f, bw, 50f), "ENCERRAR CAMPANHA", btnGray))
+        {
+            campaignQuit = true;
+            EndCampaign();
+            SetState(State.MatchEnd);
+        }
+    }
+
+    void DrawMatchEnd(float W, float H, bool narrow)
+    {
+        if (myTeam < 0 || oppTeam < 0) { SetState(State.Menu); return; }
+        DrawDim(W, H, 0.5f);
+        float cw = Mathf.Min(560f, W - 24f);
+        float cx = W / 2f - cw / 2f;
+        textMaxW = cw - 24f;
+        GUI.Box(new Rect(cx, 72f, cw, 620f), GUIContent.none, cardStyle);
+
+        string title;
+        Color tc;
+        if (campaignChampion) { title = "CAMPEÃO!"; tc = Gold; }
+        else if (campaignQuit) { title = "FIM DA CAMPANHA"; tc = new Color(0.65f, 0.88f, 1f); }
+        else if (matchOutcome > 0) { title = "VITÓRIA!"; tc = new Color(0.45f, 0.95f, 0.5f); }
+        else { title = "ELIMINADO"; tc = new Color(1f, 0.45f, 0.35f); }
+        DrawBigText(new Rect(0f, 84f, W, 80f), title, 42, (narrow ? 44f : 64f) / 42f, tc, Outline);
+        if (campaignChampion)
+        {
+            float pulse = 0.75f + 0.25f * Mathf.Sin(Time.time * 6f);
+            DrawText(new Rect(0f, 156f, W, 28f), "Você venceu todos os adversários!", 20, new Color(1f, 0.9f * pulse + 0.1f, 0.4f), TextAnchor.MiddleCenter, 1);
+        }
+
+        if (!campaignQuit)
+        {
+            float sw = 64f, shh = sw / 0.86f, y0 = 186f;
+            DrawShield(myTeam, new Rect(W / 2f - 200f, y0, sw, shh));
+            DrawShield(oppTeam, new Rect(W / 2f + 200f - sw, y0, sw, shh));
+            DrawBigText(new Rect(0f, y0 + shh / 2f - 34f, W, 68f), Goals(kicksMine) + " x " + Goals(kicksTheirs), 40, 1.3f, Color.white, Outline);
+            DrawText(new Rect(0f, y0 + shh + 4f, W, 26f), kicksMine.Count > 5 ? "nos pênaltis (morte súbita)" : "nos pênaltis",
+                     narrow ? 16 : 19, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
+        }
+
+        DrawText(new Rect(0f, 304f, W, 34f), "Vitórias na campanha: " + campaignWins, 26, Gold, TextAnchor.MiddleCenter, 1);
+        if (campaignOver && campaignRecord)
+        {
+            float pulse = 0.75f + 0.25f * Mathf.Sin(Time.time * 6f);
+            DrawText(new Rect(0f, 340f, W, 36f), "NOVO RECORDE!", 28, new Color(1f, 0.9f * pulse + 0.1f, 0.25f * pulse), TextAnchor.MiddleCenter, 2);
+        }
+        if (campaignOver)
+            DrawText(new Rect(0f, 382f, W, 30f), submitStatus, narrow ? 17 : 20, Color.white, TextAnchor.MiddleCenter, 1);
+        else if (campaignStage < campaignOrder.Count)
+            DrawText(new Rect(0f, 382f, W, 30f), "Próximo adversário: " + Teams.All[campaignOrder[campaignStage]].name, narrow ? 17 : 20, Color.white, TextAnchor.MiddleCenter, 1);
+
+        float bw = Mathf.Min(380f, cw - 60f);
+        float bx = W / 2f - bw / 2f;
+        if (!campaignOver)
+        {
+            if (Button(new Rect(bx, 446f, bw, 76f), "PRÓXIMO JOGO", btnGreen))
+            {
+                oppTeam = campaignOrder[campaignStage];
+                SetState(State.MatchIntro);
+            }
+            if (Button(new Rect(bx, 536f, bw, 56f), "ENCERRAR CAMPANHA", btnGray))
+            {
+                campaignQuit = true;
+                EndCampaign();
+            }
+        }
+        else
+        {
+            if (Button(new Rect(bx, 440f, bw, 70f), "NOVA CAMPANHA", btnPurple)) SetState(State.TeamSelect);
+            if (Button(new Rect(bx, 520f, bw, 56f), "RANKING", btnBlue))
+            {
+                rankingReturn = State.MatchEnd;
+                OpenRanking(3);
+            }
+            if (Button(new Rect(bx, 586f, bw, 52f), "MENU", btnGray))
+            {
+                SetKeeperKitOf(-1);
+                SetState(State.Menu);
+            }
+        }
     }
 }
