@@ -2479,7 +2479,8 @@ public class PenaltyGame : MonoBehaviour
     {
         if (team < 0) return;
         var tex = Teams.Shield(team);
-        if (tex != null) GUI.DrawTexture(r, tex);
+        if (tex != null) GUI.DrawTexture(r, tex, ScaleMode.ScaleToFit);
+        if (Teams.HasRealShield(team)) return;          // escudo de verdade: sem sigla por cima
         float old = textMaxW;
         textMaxW = 0f;
         DrawText(new Rect(r.x - 4f, r.y + r.height * 0.18f, r.width + 8f, r.height * 0.5f), Teams.All[team].tag,
@@ -2547,9 +2548,9 @@ public class PenaltyGame : MonoBehaviour
         DrawBigText(new Rect(0f, 32f, W, 58f), "ESCOLHA SEU TIME", 34, (narrow ? 32f : 44f) / 34f, Gold, Outline);
 
         int n = Teams.All.Length;
-        int cols = narrow ? 4 : 6;
+        int cols = narrow ? 6 : 8;
         int rows = (n + cols - 1) / cols;
-        float gx = cx + 12f, gw = cw - 24f, cellW = gw / cols, cellH = narrow ? 86f : 100f, gy = 94f;
+        float gx = cx + 12f, gw = cw - 24f, cellW = gw / cols, cellH = narrow ? 76f : 92f, gy = 94f;
         textMaxW = 0f;
         for (int i = 0; i < n; i++)
         {
@@ -2567,7 +2568,7 @@ public class PenaltyGame : MonoBehaviour
 
         float by = gy + rows * cellH + 6f;
         if (!narrow)
-            DrawText(new Rect(0f, by, W, 26f), "Série A 2027 + extras. Escudos genéricos: cores e sigla do time.", 17, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
+            DrawText(new Rect(0f, by, W, 26f), "Série A 2027 + extras (os extras só aparecem como adversários se forem rivais do seu time).", 17, new Color(0.8f, 0.86f, 1f), TextAnchor.MiddleCenter, 1);
         float bw = Mathf.Min(300f, (cw - 50f) / 2f);
         float yb = Mathf.Min(narrow ? by + 4f : by + 40f, 640f);
         if (Button(new Rect(W / 2f - bw - 6f, yb, bw, 60f), "VOLTAR", btnGray)) SetState(State.Menu);

@@ -2,8 +2,8 @@ using System.Collections.Generic;
 using UnityEngine;
 
 // Times do modo campanha (v3 fase 3): os 20 clubes da Série A de 2027 e alguns extras.
-// Os escudos são genéricos, desenhados por código com as cores do time e a sigla por cima.
-// Não são os escudos oficiais (para usar os oficiais, troque Shield() por imagens PNG).
+// Escudos: imagens em Assets/Resources/Escudos/<SIGLA>.png (256x256, fundo transparente).
+// Time sem imagem usa um escudo genérico desenhado por código, com as cores do time e a sigla por cima.
 // A "força" vai de 1 (mais fraco) a 5 (mais forte). É uma estimativa só para a dificuldade dos bots:
 // ajuste à vontade.
 public static class Teams
@@ -62,6 +62,18 @@ public static class Teams
         T("Internacional", "INT", Red, White, 0, 3, false),
         T("Ceará", "CEA", Black, White, 2, 2, false),
         T("Sport", "SPT", Red, Black, 4, 2, false),
+        T("Goiás", "GOI", Green, White, 0, 2, false),
+        T("Atlético-GO", "ACG", Red, Black, 4, 2, false),
+        T("América-MG", "AME", Green, Black, 2, 2, false),
+        T("Chapecoense", "CHP", Green, White, 0, 2, false),
+        T("Remo", "REM", C(0.05f, 0.12f, 0.35f), White, 0, 2, false),
+        T("CRB", "CRB", Red, White, 4, 1, false),
+        T("Náutico", "NAU", Red, White, 2, 1, false),
+        T("Santa Cruz", "SCZ", Black, Red, 4, 1, false),
+        T("Avaí", "AVA", Blue, White, 0, 2, false),
+        T("Figueirense", "FIG", Black, White, 2, 1, false),
+        T("Paysandu", "PAY", Sky, White, 2, 2, false),
+        T("CSA", "CSA", Blue, White, 4, 1, false),
     };
 
     // clássicos: times do mesmo grupo são rivais
@@ -70,10 +82,15 @@ public static class Teams
         new[] { "FLA", "FLU", "VAS", "BOT" },
         new[] { "PAL", "COR", "SAO", "SAN" },
         new[] { "GRE", "INT" },
-        new[] { "CAM", "CRU" },
+        new[] { "CAM", "CRU", "AME" },
         new[] { "BAH", "VIT" },
         new[] { "CAP", "CFC" },
         new[] { "FOR", "CEA" },
+        new[] { "SPT", "NAU", "SCZ" },
+        new[] { "GOI", "ACG", "VIL" },
+        new[] { "CRB", "CSA" },
+        new[] { "CHP", "AVA", "FIG" },
+        new[] { "REM", "PAY" },
     };
 
     public static bool AreRivals(int a, int b)
@@ -95,7 +112,7 @@ public static class Teams
     {
         var list = new List<int>();
         for (int i = 0; i < All.Length; i++)
-            if (i != mine && All[i].serieA) list.Add(i);
+            if (i != mine && (All[i].serieA || AreRivals(mine, i))) list.Add(i);   // extras só entram como rivais
         list.Sort((a, b) =>
         {
             bool ra = AreRivals(mine, a), rb = AreRivals(mine, b);
@@ -109,13 +126,27 @@ public static class Teams
     // ---------- escudos genéricos ----------
     static readonly Dictionary<int, Texture2D> cache = new Dictionary<int, Texture2D>();
 
+    static readonly Dictionary<int, bool> real = new Dictionary<int, bool>();
+
+    // Escudo do time: primeiro procura a imagem em Assets/Resources/Escudos/<SIGLA>.png;
+    // se não houver, desenha o escudo genérico com as cores do time.
     public static Texture2D Shield(int i)
     {
         if (i < 0 || i >= All.Length) return null;
         if (cache.TryGetValue(i, out var t) && t != null) return t;
-        t = MakeShield(All[i]);
+        t = Resources.Load<Texture2D>("Escudos/" + All[i].tag);
+        real[i] = t != null;
+        if (t == null) t = MakeShield(All[i]);
         cache[i] = t;
         return t;
+    }
+
+    // true = o time tem a imagem do escudo (aí a sigla não é escrita por cima)
+    public static bool HasRealShield(int i)
+    {
+        if (i < 0 || i >= All.Length) return false;
+        if (!real.ContainsKey(i)) Shield(i);
+        return real.TryGetValue(i, out var r) && r;
     }
 
     // meia largura do escudo na altura v (0 = ponta de baixo, 1 = topo)
